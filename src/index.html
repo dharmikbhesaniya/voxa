@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Voxa Local</title>
+    <link rel="stylesheet" href="app.css" />
+    <link rel="stylesheet" href="library.css" />
+    <script type="module" src="app.mjs"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><img src="mark.png" alt="" />Voxa</div>
+      <nav id="nav" aria-label="Workspace"></nav>
+      <div class="sidefoot">
+        <button class="model" id="model">
+          <span class="flex"><i data-icon="cpu"></i><b id="modelname">Whisper Base</b></span
+          ><span id="modelstate">Checking model…</span>
+        </button>
+        <button data-page="settings"><i data-icon="settings"></i>Settings</button>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <h1>Dictation</h1>
+        <div class="flex">
+          <span class="private"><i data-icon="shield-check"></i>On device</span
+          ><button id="help" class="icon-btn" title="Shortcuts and tips" aria-label="Shortcuts and tips">
+            <i data-icon="circle-question-mark"></i>
+          </button>
+        </div>
+      </header>
+      <div id="warning" role="status" hidden></div>
+      <section id="home">
+        <div class="studio">
+          <div class="row top">
+            <button id="input" title="Microphone settings">
+              <i data-icon="mic"></i><span id="inputname">Default microphone</span
+              ><i data-icon="chevron-down"></i>
+            </button>
+            <label class="flex" title="Speech language"
+              ><i data-icon="globe"></i
+              ><select id="language" aria-label="Speech language"></select
+            ></label>
+          </div>
+          <div class="visual">
+            <canvas id="wave" aria-hidden="true"></canvas>
+            <button id="talk" aria-label="Record" disabled><i data-icon="mic"></i></button>
+          </div>
+          <h2 id="state" role="status">Starting Voxa</h2>
+          <div id="hint"></div>
+          <progress id="progress" max="100" hidden></progress>
+        </div>
+        <div class="card editor">
+          <div class="row controls">
+            <label class="flex style"
+              ><i data-icon="wand-sparkles"></i
+              ><select id="style" aria-label="Writing style"></select
+            ></label>
+            <div class="flex">
+              <button class="btn flat" id="import"><i data-icon="file-audio"></i>Import audio</button>
+              <input type="file" hidden id="file" accept="audio/*,.wav,.mp3,.m4a,.webm,.ogg,.flac" />
+              <button class="icon-btn" id="undo" title="Undo last operation" aria-label="Undo">
+                <i data-icon="undo-2"></i>
+              </button>
+              <button class="icon-btn" id="clear" title="Clear text" aria-label="Clear text">
+                <i data-icon="trash-2"></i>
+              </button>
+            </div>
+          </div>
+          <textarea
+            id="text"
+            dir="auto"
+            maxlength="200000"
+            spellcheck="false"
+            aria-label="Editor"
+            placeholder="Your words will appear here. You can also type or paste text to edit."
+          ></textarea>
+          <div id="learn" hidden></div>
+          <div class="row editorfoot">
+            <span id="words">0 words</span>
+            <div class="flex">
+              <button class="icon-btn" id="download" aria-label="Export text" title="Export text">
+                <i data-icon="download"></i>
+              </button>
+              <button class="btn" id="note"><i data-icon="notebook-pen"></i>Save note</button>
+              <button class="btn" id="edit"><i data-icon="sparkles"></i>Rewrite</button>
+              <button class="btn primary" id="copy"><i data-icon="copy"></i>Copy</button>
+            </div>
+          </div>
+        </div>
+        <div class="row below">
+          <label class="flex"><input id="append" type="checkbox" />Append dictations</label>
+          <button id="context" class="btn flat">
+            <i data-icon="braces"></i><span id="contextLabel">Context</span>
+          </button>
+        </div>
+      </section>
+      <section id="view" hidden></section>
+    </main>
+    <dialog id="modal" aria-labelledby="modal-title"></dialog>
+    <div id="toast" hidden role="status"></div>
+  </body>
+</html>

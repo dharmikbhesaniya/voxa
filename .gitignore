@@ -1,2 +1,12 @@
 node_modules/
 dist/
+*.log
+.cache/
+desktop/windows/VoxaBridge.exe
+.env*
+.DS_Store
+coverage/
+*.wav
+*.onnx
+src/icons.mjs
+:memory:.ses

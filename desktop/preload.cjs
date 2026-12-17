@@ -1,0 +1,36 @@
+'use strict';
+const { contextBridge, ipcRenderer: ipc } = require('electron');
+const listen = (topic) => (fn) => {
+  ipc.on(topic, (_e, value) => fn(value));
+};
+if (location.pathname === '/badge.html') {
+  contextBridge.exposeInMainWorld('listenBadge', listen('badge'));
+} else if (location.pathname === '/index.html') {
+  const bridge = {
+    onShortcut: listen('shortcut'),
+    onProgress: listen('progress'),
+    onError: listen('error-message'),
+  };
+  for (const name of [
+    'init',
+    'save',
+    'reset',
+    'bind',
+    'load',
+    'transcribe',
+    'models',
+    'rewrite',
+    'abort',
+    'indicate',
+    'show',
+    'target',
+    'paste',
+    'selection',
+    'copy',
+    'mic',
+    'export',
+  ]) {
+    bridge[name] = (...args) => ipc.invoke(name, ...args);
+  }
+  contextBridge.exposeInMainWorld('voxa', bridge);
+}

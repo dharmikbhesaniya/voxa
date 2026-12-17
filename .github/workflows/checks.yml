@@ -1,0 +1,55 @@
+name: Desktop checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Test and package on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    env:
+      ONNXRUNTIME_NODE_INSTALL: skip
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      # The dist script builds the .NET bridge on Windows and disables publishing.
+      - name: Build unsigned test package
+        run: npm run dist
+      - name: Check packaged Linux app with a clean profile
+        if: runner.os == 'Linux'
+        run: xvfb-run -a node scripts/smoke.mjs --executable dist/linux-unpacked/voxa-local
+      - name: Check packaged Windows helper
+        if: runner.os == 'Windows'
+        run: node -e "require('node:fs').accessSync('dist/win-unpacked/resources/desktop/windows/VoxaBridge.exe')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-test-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

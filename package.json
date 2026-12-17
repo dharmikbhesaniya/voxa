@@ -1,18 +1,67 @@
 {
-  "name": "voxa",
-  "productName": "Voxa",
-  "version": "1.1.0",
-  "description": "Hold a key, speak, release. Clean text pastes at your cursor.",
-  "main": "main.js",
-  "author": "Voxa",
-  "scripts": { "start": "electron .", "dist": "electron-builder --win nsis --x64" },
-  "build": {
-    "appId": "app.voxa.dictation",
-    "productName": "Voxa",
-    "files": ["main.js", "preload.js", "index.html", "tray.png", "package.json"],
-    "directories": { "buildResources": "build", "output": "dist" },
-    "win": { "target": "nsis", "icon": "build/icon.ico", "signAndEditExecutable": false },
-    "nsis": { "oneClick": true, "perMachine": false, "runAfterFinish": true, "createDesktopShortcut": true, "createStartMenuShortcut": true }
+  "name": "voxa-local",
+  "version": "0.1.0",
+  "private": true,
+  "productName": "Voxa Local",
+  "description": "Private on-device dictation and editing for the desktop",
+  "main": "desktop/main.cjs",
+  "type": "module",
+  "author": "Voxa Local contributors",
+  "scripts": {
+    "prestart": "node scripts/icons.mjs && node desktop/windows/build.cjs",
+    "start": "electron .",
+    "test": "node --test test/*.test.mjs",
+    "bench": "node scripts/benchmark.mjs",
+    "dist": "node scripts/icons.mjs && node desktop/windows/build.cjs && electron-builder --publish never",
+    "pack": "node scripts/icons.mjs && node desktop/windows/build.cjs && electron-builder --dir --publish never",
+    "smoke": "node scripts/icons.mjs && node desktop/windows/build.cjs && node scripts/smoke.mjs",
+    "format": "prettier --single-quote --print-width 105 --write src desktop test scripts"
   },
-  "devDependencies": { "electron": "^33.0.0", "electron-builder": "^25.1.8" }
+  "dependencies": {
+    "@huggingface/transformers": "4.3.2"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "lucide-static": "1.93.0",
+    "playwright-core": "1.66.0",
+    "prettier": "3.10.3"
+  },
+  "build": {
+    "appId": "io.github.dharmikbhesaniya.voxalocal",
+    "directories": {
+      "buildResources": "assets",
+      "output": "dist"
+    },
+    "files": [
+      "desktop/*.cjs",
+      "src/**/*",
+      "package.json",
+      "NOTICE.txt"
+    ],
+    "asarUnpack": [
+      "node_modules/onnxruntime-node/**",
+      "node_modules/@img/**",
+      "node_modules/sharp/**"
+    ],
+    "win": {
+      "icon": "assets/app.ico",
+      "target": "nsis",
+      "extraResources": [
+        "desktop/windows/VoxaBridge.exe"
+      ]
+    },
+    "mac": {
+      "target": "dmg",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Record speech to transcribe it locally on your device."
+      }
+    },
+    "linux": {
+      "target": "tar.gz",
+      "icon": "assets/app.png",
+      "category": "Utility"
+    },
+    "npmRebuild": false
+  }
 }

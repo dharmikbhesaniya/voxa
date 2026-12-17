@@ -1,0 +1,670 @@
+import { record, microphones, decodeFile } from './audio.mjs';
+import { createShortcut } from './shortcut.mjs';
+import { commands, transformText } from './intelligence.mjs';
+import {
+  initialData,
+  models,
+  styles,
+  prune,
+  count,
+  speechOptions,
+  transcript,
+  correction,
+  editSelection,
+} from './session.mjs';
+import { languages } from './languages.mjs';
+import { renderLibrary } from './library.mjs';
+import { renderSettings } from './settings.mjs';
+import { icon } from './icons.mjs';
+import { $, menu, labels, options, toast, explain, ask, dialog, para, field, wave } from './ui.mjs';
+
+const bridge = window.voxa;
+const editor = $('text');
+const draw = wave($('wave'));
+const shortcut = createShortcut({ start: begin, stop: finish, cancel: abort });
+let system,
+  data,
+  cfg,
+  page = 'home',
+  context = '',
+  ready = false,
+  operation = null;
+let previous,
+  baseline = '',
+  debounce,
+  tick;
+const isWindows = () => system.platform === 'win32';
+
+function uiNotice() {
+  $('warning').textContent =
+    system.warning ||
+    (!system.secure
+      ? 'Secure storage is unavailable. Your settings and notes will last only until you quit Voxa.'
+      : '');
+  $('warning').hidden = !$('warning').textContent;
+}
+async function save() {
+  try {
+    prune(data);
+    await bridge.save(data);
+    return true;
+  } catch (err) {
+    toast(explain(err));
+    return false;
+  }
+}
+async function reset() {
+  if (await bridge.reset()) window.location.reload();
+}
+async function bind() {
+  Object.assign(system, await bridge.bind(cfg.key, cfg.selection));
+  if (!system.connected) toast('Shortcut unavailable. Try another key.');
+  idleUI();
+}
+function open(text) {
+  commit(text);
+  go('home');
+}
+function go(next) {
+  if (operation && next !== 'home') {
+    toast('Finish or cancel the current operation first.');
+    return;
+  }
+  if (!Object.hasOwn(labels, next)) return;
+  page = next;
+  document.querySelector('h1').textContent = labels[page][0];
+  document.querySelectorAll('[data-page]').forEach((b) => {
+    if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
+  $('home').hidden = page !== 'home';
+  $('view').hidden = page === 'home';
+  $('view').replaceChildren();
+  document.querySelector('main').scrollTop = 0;
+  const api = { data, icon, save, open, go, toast, exportFile: bridge.export, confirm: ask };
+  if (page === 'settings') {
+    renderSettings($('view'), {
+      ...api,
+      system,
+      styles,
+      models,
+      microphones,
+      load,
+      reset,
+      bind,
+      ollama: bridge.models,
+    });
+  } else if (page === 'home') {
+    if (!operation) idleUI();
+    draw();
+  } else renderLibrary(page, $('view'), api);
+}
+function setTalk(svg, label) {
+  $('talk').innerHTML = icon(svg);
+  $('talk').setAttribute('aria-label', label);
+  $('talk').title = label;
+  $('talk').disabled = false;
+}
+function updateButtons() {
+  const empty = !editor.value.trim();
+  $('words').textContent = count(editor.value).toLocaleString() + ' words';
+  for (const id of ['edit', 'note', 'copy', 'download']) $(id).disabled = !!operation || empty;
+  $('clear').disabled = !!operation || !editor.value;
+  $('undo').disabled = !!operation || previous === undefined;
+  for (const id of ['style', 'language', 'input', 'append', 'import', 'context', 'model', 'help'])
+    $(id).disabled = !!operation;
+  editor.readOnly = !!operation;
+}
+function modelLabel() {
+  $('modelname').textContent = 'Whisper ' + models[cfg.model].split(' · ')[0];
+  $('modelstate').textContent = ready
+    ? 'Ready offline'
+    : operation?.type === 'load'
+      ? 'Checking files…'
+      : 'Setup needed';
+  $('modelstate').classList.toggle('ready', ready);
+}
+function idleUI() {
+  if (!cfg || operation) return;
+  modelLabel();
+  $('progress').hidden = true;
+  $('talk').classList.remove('recording');
+  $('language').value = cfg.language;
+  $('style').value = cfg.style;
+  $('append').checked = cfg.append;
+  $('inputname').textContent = cfg.deviceId ? 'Selected microphone' : 'Default microphone';
+  if (cfg.deviceId)
+    microphones()
+      .then((list) => {
+        $('inputname').textContent =
+          list.find((x) => x.id === cfg.deviceId)?.label || 'Check microphone';
+      })
+      .catch(() => {});
+  if (ready) {
+    setTalk('mic', 'Start recording');
+    $('state').textContent = 'Ready to dictate';
+    $('hint').textContent = 'Click the microphone to start';
+    if (system.connected) {
+      $('hint').textContent = isWindows() ? 'Hold ' : 'Press ';
+      const key = document.createElement('kbd');
+      key.textContent = cfg.key;
+      $('hint').append(
+        key,
+        isWindows() ? ' to talk or double-tap for hands-free' : ' to start and stop hands-free',
+      );
+    }
+  } else {
+    setTalk('download', 'Download ' + $('modelname').textContent);
+    $('state').textContent = 'Download ' + $('modelname').textContent;
+    $('hint').textContent =
+      models[cfg.model].split(' · ')[1] + ' from Hugging Face · Works offline after setup';
+  }
+  updateButtons();
+}
+function task(type, title, hint, source = 'button') {
+  const job = { type, source, controller: new AbortController() };
+  operation = job;
+  go('home');
+  $('state').textContent = title;
+  $('hint').textContent = hint;
+  setTalk('x', 'Cancel');
+  $('progress').hidden = true;
+  updateButtons();
+  return job;
+}
+function done(job) {
+  if (operation !== job) return;
+  clearInterval(tick);
+  operation = null;
+  draw();
+  shortcut.reset();
+  bridge.indicate('');
+  idleUI();
+}
+function abort() {
+  const job = operation;
+  if (!job) return;
+  job.controller.abort();
+  job.recorder?.cancel();
+  bridge.abort();
+  done(job);
+  toast('Cancelled');
+}
+function problem(job, error) {
+  if (operation !== job) return;
+  job.controller.abort();
+  job.recorder?.cancel();
+  done(job);
+  bridge.show();
+  toast(explain(error));
+}
+async function load(download = false) {
+  if (operation) return;
+  ready = false;
+  const job = task('load', 'Checking Whisper', 'Looking for local model files');
+  modelLabel();
+  try {
+    await bridge.load(cfg.model, download);
+    if (operation === job) ready = true;
+  } catch (err) {
+    if (operation === job && (download || !explain(err).includes('missing or incomplete')))
+      toast(explain(err));
+  } finally {
+    done(job);
+  }
+}
+function validStart() {
+  if (!data || operation || $('modal').open || document.querySelector('dialog[open]')) return false;
+  if (!ready) {
+    bridge.show();
+    go('home');
+    toast('Download a speech model first.');
+    return false;
+  }
+  return true;
+}
+function begin() {
+  return startCapture('key');
+}
+async function startCapture(source) {
+  if (!validStart()) {
+    shortcut.reset();
+    return;
+  }
+  const job = task('mic', 'Starting microphone', 'Press Esc to cancel', source);
+  const signal = job.controller.signal;
+  bridge.indicate('listening');
+  try {
+    if (source === 'key' || source === 'command') {
+      job.target = await bridge.target();
+      signal.throwIfAborted();
+      if (source === 'command') {
+        job.selected = job.target.id ? await bridge.selection(job.target.id) : '';
+        if (!job.selected) throw new Error('Select text in a supported field first.');
+      }
+    }
+    signal.throwIfAborted();
+    if (!(await bridge.mic())) throw new Error('Allow microphone access in system settings.');
+    signal.throwIfAborted();
+    const recorder = await record({
+      deviceId: cfg.deviceId,
+      signal,
+      onLevel: draw,
+      onLimit: () => finish(),
+      onError: (error) => problem(job, error),
+    });
+    if (signal.aborted) {
+      recorder.cancel();
+      return;
+    }
+    job.recorder = recorder;
+    const started = performance.now();
+    setTalk('square', 'Stop recording');
+    $('talk').classList.add('recording');
+    $('state').textContent = source === 'command' ? 'Speak an editing command' : 'Listening…';
+    const clock = () => {
+      const elapsed = Math.floor((performance.now() - started) / 1000);
+      const action =
+        source === 'command' || shortcut.mode === 'locked'
+          ? 'Tap ' + cfg.key + ' or click stop'
+          : source === 'key'
+            ? 'Release ' + cfg.key + ' to finish'
+            : 'Click stop to finish';
+      $('hint').textContent =
+        Math.floor(elapsed / 60) +
+        ':' +
+        String(elapsed % 60).padStart(2, '0') +
+        '  ·  ' +
+        action +
+        '  ·  Esc cancels';
+    };
+    tick = setInterval(clock, 300);
+    clock();
+  } catch (error) {
+    problem(job, error);
+  }
+}
+async function finish() {
+  const job = operation;
+  if (job?.type !== 'mic') return;
+  if (!job.recorder) {
+    problem(job, new Error('Wait for the microphone to start before releasing.'));
+    return;
+  }
+  clearInterval(tick);
+  shortcut.reset();
+  job.type = 'process';
+  draw();
+  bridge.indicate('working');
+  $('state').textContent = 'Transcribing locally';
+  $('hint').textContent = 'Press Esc to cancel';
+  $('talk').classList.remove('recording');
+  setTalk('x', 'Cancel');
+  try {
+    await processAudio(job, await job.recorder.stop());
+  } catch (err) {
+    problem(job, err);
+  }
+}
+async function processAudio(job, samples) {
+  const signal = job.controller.signal;
+  const duration = samples.length / 16000;
+  const command = job.source === 'command';
+  let raw;
+  try {
+    signal.throwIfAborted();
+    raw = await bridge.transcribe(samples, speechOptions(data, context, command, job.target?.app));
+  } finally {
+    samples.fill(0);
+  }
+  signal.throwIfAborted();
+  if (!raw?.trim()) throw new Error('No speech detected. Try speaking closer to the microphone.');
+  let { text, style } = command
+    ? { text: job.selected, style: 'command' }
+    : transcript(raw, data, job.target?.app, context);
+  let caution = '';
+  if (
+    !command &&
+    !cfg.translate &&
+    ((cfg.language === 'hi' && !/\p{Script=Devanagari}/u.test(raw)) ||
+      (cfg.language === 'gu' && !/\p{Script=Gujarati}/u.test(raw)))
+  ) {
+    caution = 'Check the script before copying. Try a larger model for this language.';
+  }
+  if (command) {
+    $('state').textContent = 'Applying your command';
+    text = await editSelection(text, raw, cfg, context, bridge.rewrite);
+  } else if (style !== 'verbatim' && cfg.autoRewrite && cfg.writer && cfg.custom.trim()) {
+    $('state').textContent = 'Rewriting locally';
+    try {
+      text = await bridge.rewrite({ model: cfg.writer, instruction: cfg.custom, text, context });
+    } catch (error) {
+      caution = 'Showing basic formatting. ' + explain(error);
+    }
+  }
+  signal.throwIfAborted();
+  if (!text) throw new Error('Nothing left after formatting. Try Verbatim style.');
+  const separator = editor.value.endsWith('\n') || text.startsWith('\n') ? '' : '\n';
+  const result = !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
+  if (result.length > editor.maxLength)
+    throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
+  commit(result);
+  const time = Date.now();
+  if (cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
+  if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
+  const outside = job.source === 'key' || command || job.source === 'toggle';
+  let pasted = false;
+  if (outside && cfg.paste && job.target?.id && !caution) {
+    // No automatic Enter. Multiline content can execute in terminals even without Enter.
+    if (!/^(?:pwsh|powershell|cmd|windowsterminal|mintty|conhost|wezterm-gui)$/i.test(job.target.app)) {
+      pasted = await bridge.paste(job.target.id, text);
+    }
+  }
+  if (cfg.history !== 'off' || cfg.stats) await save();
+  if (operation !== job) return;
+  if (outside && !pasted) bridge.show();
+  done(job);
+  if (caution) toast(caution);
+  else if (pasted) toast('Inserted into ' + job.target.app);
+  else if (outside && cfg.paste) toast('Kept in Voxa. The destination was unavailable or changed.');
+}
+function onShortcut(type) {
+  if (type === 'cancel') {
+    abort();
+    return;
+  }
+  if (!data || document.querySelector('dialog[open]')) return;
+  if (type === 'up') {
+    shortcut.up();
+    return;
+  }
+  if (operation && operation.type !== 'mic') return;
+  if (operation && operation.source !== 'key') {
+    if (type === 'down' || type === 'toggle') finish();
+    return;
+  }
+  if (type === 'down') shortcut.down();
+  if (type === 'toggle') operation ? finish() : startCapture('toggle');
+  if (type === 'command' && !operation) startCapture('command');
+}
+function commit(value) {
+  previous = editor.value;
+  editor.value = value;
+  baseline = value;
+  editor.scrollTop = editor.scrollHeight;
+  $('learn').hidden = true;
+  updateButtons();
+}
+function learn() {
+  const pair = correction(baseline, editor.value);
+  const node = $('learn');
+  node.hidden = !pair || !!operation || cfg.style === 'verbatim';
+  if (node.hidden) return;
+  node.replaceChildren();
+  const description = document.createElement('span');
+  description.textContent = 'Remember “' + pair.from + '” as “' + pair.to + '”?';
+  const add = document.createElement('button');
+  add.className = 'btn';
+  add.textContent = 'Add to dictionary';
+  add.onclick = async () => {
+    const previous = data.dictionary;
+    const rest = previous.filter((item) => item.from.toLowerCase() !== pair.from.toLowerCase());
+    if (data.snippets.some((s) => s.from.toLowerCase() === pair.from.toLowerCase())) {
+      toast('That phrase already triggers a snippet.');
+      return;
+    }
+    if (rest.length >= 1000) {
+      toast('Dictionary is full. Remove a term first.');
+      return;
+    }
+    data.dictionary = [pair, ...rest];
+    if (await save()) {
+      node.hidden = true;
+      toast('Dictionary updated');
+      baseline = editor.value;
+    } else data.dictionary = previous;
+  };
+  node.append(description, add);
+}
+async function transform() {
+  const a = editor.selectionStart,
+    b = editor.selectionEnd;
+  const selected = a !== b;
+  const start = selected ? a : 0,
+    end = selected ? b : editor.value.length;
+  const text = editor.value.slice(start, end);
+  const choice = field('Action', 'select');
+  const manual = [...commands, 'Format with current style'];
+  const ai = [
+    'Summarize',
+    'Meeting notes',
+    'Draft a reply',
+    'Shorten',
+    'Translate',
+    'Custom instruction',
+  ];
+  options(
+    choice.input,
+    [...manual, ...ai].map((c) => [c, c + (ai.includes(c) ? ' · Ollama' : '')]),
+    'Clean up',
+  );
+  const extra = field('Instruction', 'textarea', cfg.custom);
+  const note = para('');
+  const refresh = () => {
+    const option = choice.input.value;
+    extra.group.hidden = !['Translate', 'Custom instruction'].includes(option);
+    if (option === 'Translate') extra.input.value = 'Translate to English.';
+    if (option === 'Custom instruction') extra.input.value = cfg.custom;
+    note.textContent = ai.includes(option)
+      ? cfg.writer
+        ? 'Use ' + cfg.writer + ' on this device.'
+        : 'Choose a local Ollama model in Settings for this action.'
+      : 'Runs locally without a writing model.';
+  };
+  choice.input.onchange = refresh;
+  refresh();
+  if (
+    !(await dialog(
+      selected ? 'Edit selection' : 'Rewrite text',
+      [choice.group, extra.group, note],
+      'Apply',
+    ))
+  )
+    return;
+  const option = choice.input.value;
+  if (ai.includes(option) && !cfg.writer) {
+    go('settings');
+    toast('Connect a local Ollama model first.');
+    return;
+  }
+  const job = task('rewrite', 'Rewriting locally', 'Press Esc to cancel');
+  try {
+    const prompts = {
+      Summarize: 'Summarize this text concisely.',
+      'Meeting notes':
+        'Write concise meeting notes with headings for summary, decisions and action items. Preserve owners and due dates if stated.',
+      Shorten: 'Shorten this text without losing details.',
+      'Draft a reply': 'Write a short, helpful reply. Do not invent commitments.',
+    };
+    const modified =
+      option === 'Format with current style'
+        ? transcript(text, data, '', context).text
+        : ai.includes(option)
+          ? await bridge.rewrite({
+              text,
+              context,
+              model: cfg.writer,
+              instruction: prompts[option] || extra.input.value,
+            })
+          : transformText(text, option);
+    if (operation !== job) return;
+    commit(editor.value.slice(0, start) + modified + editor.value.slice(end));
+    done(job);
+    toast('Applied. Use Undo to revert.');
+  } catch (error) {
+    problem(job, error);
+  }
+}
+async function configureInput() {
+  const devices = await microphones();
+  const select = field('Input device', 'select');
+  options(select.input, [['', 'System default'], ...devices.map((d) => [d.id, d.label])], cfg.deviceId);
+  if (
+    await dialog(
+      'Microphone',
+      [
+        select.group,
+        para(
+          'Record once to let your system show microphone names. Voxa records only while you dictate.',
+        ),
+      ],
+      'Save',
+    )
+  ) {
+    cfg.deviceId = select.input.value;
+    idleUI();
+    await save();
+  }
+}
+async function help() {
+  const key = system.connected ? cfg.key : 'the record button';
+  await dialog(
+    'How to use Voxa',
+    [
+      para(
+        isWindows() && system.connected
+          ? 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
+          : 'Use ' + key + ' to start and stop recording.',
+      ),
+      para('Esc cancels recording. Each session lasts up to 20 minutes. Auto-paste is off by default.'),
+      para(
+        'Try “new line”, “new paragraph”, “coffee at two, actually three” or “one apples two pears”. Verbatim preserves the speech model output.',
+      ),
+      para(
+        'Select text in the editor and choose Rewrite. Windows selection commands can be enabled separately in Settings.',
+      ),
+      para('Closing the window hides Voxa. Choose Quit Voxa from the system tray to exit.'),
+    ],
+    'Got it',
+    '',
+  );
+}
+function wire() {
+  menu();
+  options($('style'), Object.entries(styles), cfg.style);
+  options(
+    $('language'),
+    languages.map((l) => [l.code, l.name]),
+    cfg.language,
+  );
+  for (const b of document.querySelectorAll('[data-page]')) b.onclick = () => go(b.dataset.page);
+  $('talk').onclick = () => {
+    if (operation?.type === 'mic') finish();
+    else if (operation) abort();
+    else if (!ready) load(true);
+    else startCapture('button');
+  };
+  $('model').onclick = () => go('settings');
+  $('input').onclick = configureInput;
+  $('help').onclick = help;
+  $('append').onchange = () => {
+    cfg.append = $('append').checked;
+    save();
+  };
+  for (const key of ['language', 'style'])
+    $(key).onchange = () => {
+      cfg[key] = $(key).value;
+      save();
+    };
+  $('context').onclick = async () => {
+    const hints = field('Names, words or code identifiers', 'textarea', context, 8192);
+    if (
+      await dialog(
+        'Session context',
+        [
+          hints.group,
+          para(
+            'Give Whisper spelling hints and restore identifiers like userProfile. Hints are also used for local AI edits and discarded when you quit.',
+          ),
+        ],
+        'Apply',
+      )
+    ) {
+      context = hints.input.value.trim();
+      $('contextLabel').textContent = context ? 'Context active' : 'Context';
+    }
+  };
+  editor.oninput = () => {
+    updateButtons();
+    clearTimeout(debounce);
+    debounce = setTimeout(learn, 650);
+  };
+  $('undo').onclick = () => {
+    if (previous !== undefined) commit(previous);
+  };
+  $('clear').onclick = () => commit('');
+  $('copy').onclick = async () => {
+    await bridge.copy(editor.value);
+    toast('Copied to clipboard');
+  };
+  $('download').onclick = async () => {
+    if (await bridge.export(editor.value, 'txt')) toast('Text exported');
+  };
+  $('edit').onclick = transform;
+  $('note').onclick = async () => {
+    data.notes.unshift({ time: Date.now(), text: editor.value });
+    if (await save()) toast(system.secure ? 'Saved in Notes' : 'Saved for this session');
+    else data.notes.shift();
+  };
+  $('import').onclick = () => {
+    if (!ready) return toast('Download a speech model before importing audio.');
+    $('file').click();
+  };
+  $('file').onchange = async () => {
+    const file = $('file').files[0];
+    $('file').value = '';
+    if (!file || operation) return;
+    const job = task('process', 'Reading audio', 'Press Esc to cancel');
+    try {
+      await processAudio(job, await decodeFile(file));
+    } catch (error) {
+      problem(job, error);
+    }
+  };
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && operation) abort();
+  });
+  bridge.onError((message) => {
+    system.connected = false;
+    toast(message);
+    idleUI();
+  });
+  bridge.onShortcut(onShortcut);
+  bridge.onProgress(({ message, percent }) => {
+    if (!operation) return;
+    $('state').textContent = message;
+    $('progress').hidden = false;
+    $('progress').value = percent;
+    $('hint').textContent = Math.floor(percent) + '% · Esc to cancel';
+  });
+}
+async function boot() {
+  system = await bridge.init();
+  data = initialData(system.data);
+  cfg = data.settings;
+  wire();
+  uiNotice();
+  if (prune(data)) await save();
+  setInterval(() => {
+    if (prune(data)) {
+      save();
+      if (page === 'history') go(page);
+    }
+  }, 60000);
+  await load(false);
+}
+window.addEventListener('unhandledrejection', (e) => toast(explain(e.reason)));
+boot().catch((error) => {
+  $('state').textContent = 'Voxa could not start';
+  $('hint').textContent = explain(error);
+});
