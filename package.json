@@ -52,8 +52,27 @@
       ]
     },
     "mac": {
-      "target": "dmg",
+      "target": [
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "minimumSystemVersion": "14.0",
+      "icon": "assets/app.png",
+      "artifactName": "Voxa-Local-${version}-macOS-${arch}.${ext}",
+      "identity": "-",
+      "entitlements": "assets/entitlements.mac.plist",
+      "entitlementsInherit": "assets/entitlements.mac.plist",
+      "files": [
+        "!node_modules/onnxruntime-node/bin/napi-v6/{linux,win32}/**"
+      ],
       "extendInfo": {
+        "NSBluetoothAlwaysUsageDescription": null,
+        "NSBluetoothPeripheralUsageDescription": null,
+        "NSCameraUsageDescription": null,
+        "NSAudioCaptureUsageDescription": null,
         "NSMicrophoneUsageDescription": "Record speech to transcribe it locally on your device."
       }
     },

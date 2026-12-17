@@ -48,3 +48,7 @@ For one clip use `npm run bench -- clip_01.wav --reference transcript.txt --mode
 - The Windows x64 build was cross-packaged. The helper compiled against .NET Framework 4.8. Executable architecture, native dependencies, application source and ZIP integrity were checked. Windows shortcuts, focus, clipboard restoration and insertion still require a live Windows test.
 - There was no physical microphone, macOS runtime, live Ollama model or paid reference service in these checks. Local writing requests were tested with mock responses. No signed installers have been released.
 - Before enabling Windows paste, test a plain editor, a changed selection, another app gaining focus and clipboard restoration. Keep auto-paste off in sensitive contexts. Before relying on persistent notes, confirm that no keyring warning is shown and reopen a saved test note after restarting.
+
+## Apple silicon test ZIP
+
+The v0.1.0 Mac test build targets arm64 and requires macOS 14 or later for the native ONNX runtime. It was cross-packaged on Linux from Electron 45.7.0 with locked Darwin arm64 dependencies, then signed ad hoc using rcodesign. Offline checks covered all 19 Mach-O files, nine bundle signatures, the ASAR header and source, the microphone usage message, the app icon and ZIP contents including framework links. These checks cannot establish Apple notarization, Gatekeeper approval or actual Mac behavior. Test startup, the microphone prompt, F8 toggle and a short offline dictation on macOS before relying on the app.

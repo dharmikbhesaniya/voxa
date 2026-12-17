@@ -4,6 +4,10 @@ Dictate, edit, and keep notes on your own computer. This experimental desktop ap
 
 ## Start here
 
+**Mac with Apple silicon** — Use macOS Sonoma 14 or newer. The speech runtime requires this version. Download the macOS arm64 ZIP and its checksum from the test release. In the download folder, check the ZIP with `shasum -a 256 -c Voxa-Local-0.1.0-macOS-arm64.zip.sha256`. Double-click the ZIP, move **Voxa Local.app** to **Applications**, then open it. This test build is ad hoc signed and has no Apple notarization. If macOS cannot verify the developer, review [Apple's guidance](https://support.apple.com/en-us/102445). Only approve a build you trust. Leave macOS security protections enabled.
+
+Choose **Download Whisper Base** and allow the microphone when prompted. Click the microphone once to start and again to stop. Try **Fn + F8** if F8 controls media playback. Use **Copy** and **Command + V** to transfer the result. To change microphone access, open **System Settings → Privacy & Security → Microphone**. The menu bar icon lets you reopen or quit Voxa.
+
 **Windows x64 test ZIP** — Extract the entire folder, then open `Voxa Local.exe`. The test package is unsigned. Use Windows 10 or 11 x64 with .NET Framework 4.8 and the [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). Check the archive checksum before use. If your system blocks it, build from reviewed source.
 
 **Linux x64 test archive** — Extract the folder and run `./voxa-local` from it in a desktop session. The OS must support Chromium's sandbox. A working desktop keyring is needed for persistent storage.
@@ -59,7 +63,7 @@ History, usage statistics, selection commands, paste and the writing model start
 ## Development and verification
 
 - `npm run smoke` checks the Electron UI with a separate test profile. A Linux CI host can use `xvfb-run -a npm run smoke`.
-- `npm run pack` builds an unpacked app. `npm run dist` builds for the current OS without publishing. GitHub Actions is configured for pull requests and manual runs on Windows, macOS and Linux. Signing and automatic updates are not configured.
+- `npm run pack` builds an unpacked app. `npm run dist` builds for the current OS without publishing. On an Apple silicon Mac, run it after `npm ci` to make the arm64 test ZIP in `dist/`. GitHub Actions is configured for pull requests and manual runs on Windows, macOS and Linux. The macOS target uses ad hoc signing for local tests. Developer ID signing, notarization and automatic updates are not configured.
 - `npm run bench -- sample.wav --reference expected.txt --model base --language en --download` measures word error rate and latency. Omit `--download` after setup. The CLI has a separate cache under `.cache/voxa`.
 - `npm run smoke -- --cache .cache/voxa --wav sample.wav --expect hello` also checks offline import and the microphone pipeline using a known 16 kHz mono PCM WAV containing “hello”. Choose an expected word actually present in your recording.
 - The desktop main process, Windows bridge, speech worker and vault are under `desktop/`. The sandboxed editor, capture worklet, settings, library and formatter are in `src/`. Tests live in `test/`.
