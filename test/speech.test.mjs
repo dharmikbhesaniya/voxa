@@ -5,7 +5,13 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSpeech } from '../desktop/speech.cjs';
-import { splitSpeech, validFile, download, repeatingTail } from '../desktop/inference.cjs';
+import {
+  splitSpeech,
+  validFile,
+  download,
+  repeatingTail,
+  splitOverflow,
+} from '../desktop/inference.cjs';
 import { readWav, measure } from '../scripts/benchmark.mjs';
 
 const rate = 16000;
@@ -181,4 +187,15 @@ test('word errors count substitutions, deletions and insertions across Unicode s
   });
   assert.equal(measure('one two', '').wordErrorRate, 1);
   assert.throws(() => measure('...', 'hello'), /contain words/);
+});
+
+test('a full decoder window can be retried at a nearby pause without losing samples', () => {
+  const audio = tone(12);
+  const pause = 6 * rate + 3200;
+  audio.fill(0, pause, pause + 320);
+  const [left, right] = splitOverflow(audio);
+  assert.equal(left.length, pause + 160);
+  assert.equal(left.length + right.length, audio.length);
+  assert.equal(right.byteOffset, left.byteLength);
+  assert.throws(() => splitOverflow(tone(7)), /Incomplete transcript/);
 });

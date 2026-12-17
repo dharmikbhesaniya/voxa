@@ -291,6 +291,26 @@ function repeatingTail(ids, skip = 0) {
   return false;
 }
 
+// Whisper tokens can represent only part of a Unicode character. On a full
+// decoder window, retry smaller audio spans, cutting near a pause. A minimum
+// length bounds retries even if the model never emits its end token.
+function splitOverflow(chunk) {
+  if (chunk.length < 8 * 16000)
+    throw new Error('Incomplete transcript. Try a clearer recording or a different language or model.');
+  let cut = Math.floor(chunk.length / 2);
+  let minimum = Infinity;
+  const start = cut - 16000;
+  for (let left = start; left < start + 32000; left += 320) {
+    let power = 0;
+    for (let i = left; i < left + 320; i++) power += chunk[i] * chunk[i];
+    if (power < minimum) {
+      minimum = power;
+      cut = left + 160;
+    }
+  }
+  return [chunk.subarray(0, cut), chunk.subarray(cut)];
+}
+
 async function decode(chunks, { language, prompt, translate }, signal, progress) {
   if (!chunks.length) return '';
   const { tokenizer, processor, model } = recognizer;
@@ -303,7 +323,8 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
     .slice(0, 64);
   const prefix = prompt.trim() && context.length ? [config.prev_sot_token_id, ...context] : [];
   const result = [];
-  for (const [i, chunk] of chunks.entries()) {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
     signal.throwIfAborted();
     progress('Transcribing locally', Math.floor((i * 100) / chunks.length));
     const { input_features } = await processor(chunk);
@@ -324,10 +345,9 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
       const ids = await model.generate({
         inputs: input_features,
         decoder_input_ids: decoder,
-        max_new_tokens: Math.min(
-          config.max_length - decoder.length,
-          32 + Math.ceil((chunk.length / 16000) * 15),
-        ),
+        // A per-second estimate clips several Indic scripts. Let the actual
+        // token budget, including any supplied prompt, bound the generation.
+        max_new_tokens: config.max_length - decoder.length,
         ...(retry ? { no_repeat_ngram_size: 6 } : {}),
         // Transformers.js 4.3.2's Whisper wrapper drops stopping_criteria.
         // End this single-item batch through the forwarded logits processor.
@@ -352,7 +372,16 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
       }
     }
     if (!tokens) throw new Error('Repetitive speech result. Try a larger model or a shorter recording.');
+    if (Number(tokens.at(-1)) !== config.eos_token_id) {
+      chunks.splice(i, 1, ...splitOverflow(chunk));
+      i--;
+      continue;
+    }
     const text = tokenizer.decode(tokens, { skip_special_tokens: true }).trim();
+    if (text.includes('\uFFFD'))
+      throw new Error(
+        'The model returned an incomplete character. Try a different model or a shorter recording.',
+      );
     if (text) result.push(text);
   }
   progress('Transcribed locally', 100);
@@ -360,4 +389,4 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
 }
 
 // Worker internals for deterministic cache/integrity and segmentation tests.
-module.exports = { splitSpeech, validFile, download, repeatingTail };
+module.exports = { splitSpeech, validFile, download, repeatingTail, splitOverflow };
