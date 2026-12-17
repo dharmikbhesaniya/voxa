@@ -34,6 +34,51 @@ let previous,
   debounce,
   tick;
 const isWindows = () => system.platform === 'win32';
+const isMac = () => system.platform === 'darwin';
+const macHints = {
+  error: 'The Mac shortcut could not start. Reopen Voxa or use the microphone button.',
+  microphone: 'Allow Microphone access in System Settings → Privacy & Security, then try again.',
+  accessibility:
+    'Enable Voxa under System Settings → Privacy & Security → Accessibility. Reopen Voxa if needed.',
+  ready: 'Hold Fn alone in a text field. Release to insert without using the clipboard.',
+  off: 'Turn on Fn to type directly into other apps. The clipboard stays unchanged.',
+};
+function updateMacStatus(status) {
+  const changed = system.macStatus !== status;
+  system.macStatus = status;
+  const setup = $('mac-setup');
+  setup.hidden = !isMac() || status === 'ready' || page !== 'home';
+  setup.textContent = cfg.macFn ? 'Check Fn permissions' : 'Enable Fn dictation';
+  setup.title = macHints[status] || '';
+  if ($('setting-macFn-hint')) $('setting-macFn-hint').textContent = macHints[status];
+  if (changed && status === 'ready') toast('Fn dictation enabled. Try it in Notes.');
+  idleUI();
+}
+async function configureMac(value) {
+  if (value) {
+    const proceed = await dialog(
+      'Hold Fn to dictate',
+      [
+        para(
+          'In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing”. Quit other apps that use Fn for dictation.',
+        ),
+        para(
+          'Allow Microphone to record while you hold Fn. Allow Accessibility to insert text in the original field without using your clipboard.',
+        ),
+        para(
+          'In Privacy & Security, enable Voxa Local for both permissions. When running from source, look for Electron.',
+        ),
+      ],
+      'Allow access',
+    );
+    if (!proceed) return;
+    await bridge.setupMac();
+  }
+  const previous = cfg.macFn;
+  cfg.macFn = value;
+  if (!(await save())) cfg.macFn = previous;
+  if (value && cfg.macFn && system.macStatus !== 'ready') toast(macHints[system.macStatus]);
+}
 
 function uiNotice() {
   $('warning').textContent =
@@ -72,6 +117,7 @@ function go(next) {
   }
   if (!Object.hasOwn(labels, next)) return;
   page = next;
+  $('mac-setup').hidden = !isMac() || system.macStatus === 'ready' || page !== 'home';
   document.querySelector('h1').textContent = labels[page][0];
   document.querySelectorAll('[data-page]').forEach((b) => {
     if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
@@ -92,6 +138,8 @@ function go(next) {
       load,
       reset,
       bind,
+      configureMac,
+      macHints,
       ollama: bridge.models,
     });
   } else if (page === 'home') {
@@ -111,7 +159,17 @@ function updateButtons() {
   for (const id of ['edit', 'note', 'copy', 'download']) $(id).disabled = !!operation || empty;
   $('clear').disabled = !!operation || !editor.value;
   $('undo').disabled = !!operation || previous === undefined;
-  for (const id of ['style', 'language', 'input', 'append', 'import', 'context', 'model', 'help'])
+  for (const id of [
+    'style',
+    'language',
+    'input',
+    'append',
+    'import',
+    'context',
+    'model',
+    'help',
+    'mac-setup',
+  ])
     $(id).disabled = !!operation;
   editor.readOnly = !!operation;
 }
@@ -144,7 +202,9 @@ function idleUI() {
     setTalk('mic', 'Start recording');
     $('state').textContent = 'Ready to dictate';
     $('hint').textContent = 'Click the microphone to start';
-    if (system.connected) {
+    if (isMac() && cfg.macFn) {
+      $('hint').textContent = macHints[system.macStatus];
+    } else if (system.connected) {
       $('hint').textContent = isWindows() ? 'Hold ' : 'Press ';
       const key = document.createElement('kbd');
       key.textContent = cfg.key;
@@ -226,14 +286,16 @@ function validStart() {
 function begin() {
   return startCapture('key');
 }
-async function startCapture(source) {
+async function startCapture(source, target) {
   if (!validStart()) {
+    if (source === 'fn') bridge.ignoreMac();
     shortcut.reset();
     return;
   }
   const job = task('mic', 'Starting microphone', 'Press Esc to cancel', source);
+  if (source === 'fn') job.target = target;
   const signal = job.controller.signal;
-  bridge.indicate('listening');
+  bridge.indicate(source === 'fn' ? 'starting' : 'listening');
   try {
     if (source === 'key' || source === 'command') {
       job.target = await bridge.target();
@@ -258,6 +320,7 @@ async function startCapture(source) {
       return;
     }
     job.recorder = recorder;
+    if (source === 'fn') bridge.indicate('listening');
     const started = performance.now();
     setTalk('square', 'Stop recording');
     $('talk').classList.add('recording');
@@ -265,11 +328,13 @@ async function startCapture(source) {
     const clock = () => {
       const elapsed = Math.floor((performance.now() - started) / 1000);
       const action =
-        source === 'command' || shortcut.mode === 'locked'
-          ? 'Tap ' + cfg.key + ' or click stop'
-          : source === 'key'
-            ? 'Release ' + cfg.key + ' to finish'
-            : 'Click stop to finish';
+        source === 'fn'
+          ? 'Release Fn to finish'
+          : source === 'command' || shortcut.mode === 'locked'
+            ? 'Tap ' + cfg.key + ' or click stop'
+            : source === 'key'
+              ? 'Release ' + cfg.key + ' to finish'
+              : 'Click stop to finish';
       $('hint').textContent =
         Math.floor(elapsed / 60) +
         ':' +
@@ -288,6 +353,11 @@ async function finish() {
   const job = operation;
   if (job?.type !== 'mic') return;
   if (!job.recorder) {
+    if (job.source === 'fn') {
+      job.controller.abort();
+      done(job);
+      return;
+    }
     problem(job, new Error('Wait for the microphone to start before releasing.'));
     return;
   }
@@ -352,9 +422,12 @@ async function processAudio(job, samples) {
   const time = Date.now();
   if (cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
   if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
-  const outside = job.source === 'key' || command || job.source === 'toggle';
+  const fn = job.source === 'fn';
+  const outside = job.source === 'key' || command || job.source === 'toggle' || fn;
   let pasted = false;
-  if (outside && cfg.paste && job.target?.id && !caution) {
+  if (fn && cfg.macFn && job.target?.id && !caution) {
+    pasted = await bridge.insertMac(job.target.id, text);
+  } else if (!fn && outside && cfg.paste && job.target?.id && !caution) {
     // No automatic Enter. Multiline content can execute in terminals even without Enter.
     if (!/^(?:pwsh|powershell|cmd|windowsterminal|mintty|conhost|wezterm-gui)$/i.test(job.target.app)) {
       pasted = await bridge.paste(job.target.id, text);
@@ -366,9 +439,19 @@ async function processAudio(job, samples) {
   done(job);
   if (caution) toast(caution);
   else if (pasted) toast('Inserted into ' + job.target.app);
-  else if (outside && cfg.paste) toast('Kept in Voxa. The destination was unavailable or changed.');
+  else if (fn || (outside && cfg.paste))
+    toast('Kept in Voxa. The destination was unavailable or changed.');
 }
 function onShortcut(type) {
+  if (type === 'fn-up') {
+    if (operation?.source === 'fn') finish();
+    return;
+  }
+  if (type?.type === 'fn-down') {
+    if (isMac() && cfg.macFn && !operation) startCapture('fn', type.target);
+    else bridge.ignoreMac();
+    return;
+  }
   if (type === 'cancel') {
     abort();
     return;
@@ -536,7 +619,14 @@ async function help() {
           ? 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
           : 'Use ' + key + ' to start and stop recording.',
       ),
-      para('Esc cancels recording. Each session lasts up to 20 minutes. Auto-paste is off by default.'),
+      para('Esc cancels recording. Each session lasts up to 20 minutes.'),
+      ...(isMac()
+        ? [
+            para(
+              'Enable Fn dictation and set the Globe key to Do Nothing in Keyboard settings. Hold Fn alone, speak and release to type in a supported text field. Leave the cursor in place until the text appears.',
+            ),
+          ]
+        : []),
       para(
         'Try “new line”, “new paragraph”, “coffee at two, actually three” or “one apples two pears”. Verbatim preserves the speech model output.',
       ),
@@ -551,6 +641,11 @@ async function help() {
 }
 function wire() {
   menu();
+  if (isMac()) {
+    $('mac-setup').onclick = () => configureMac(true);
+    bridge.onMacStatus(updateMacStatus);
+    updateMacStatus(system.macStatus);
+  }
   options($('style'), Object.entries(styles), cfg.style);
   options(
     $('language'),

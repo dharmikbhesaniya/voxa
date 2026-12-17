@@ -1,3 +1,4 @@
 window.listenBadge((state) => {
-  document.getElementById('status').textContent = state === 'working' ? 'Working…' : 'Listening…';
+  document.getElementById('status').textContent =
+    state === 'starting' ? 'Starting…' : state === 'working' ? 'Working…' : 'Listening…';
 });

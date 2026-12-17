@@ -16,6 +16,7 @@ export function renderSettings(container, api) {
   const { data, system, toast } = api;
   const settings = data.settings;
   const windows = system.platform === 'win32';
+  const mac = system.platform === 'darwin';
   const root = element('div', '', 'settings');
   container.replaceChildren(root);
 
@@ -166,6 +167,21 @@ export function renderSettings(container, api) {
   );
 
   const shortcuts = section('shortcuts', 'Shortcuts and insertion', 'keyboard');
+  if (mac) {
+    preference(
+      shortcuts,
+      'macFn',
+      'Hold Fn to dictate',
+      api.macHints[system.macStatus],
+      null,
+      api.configureMac,
+    );
+    row(
+      shortcuts,
+      'Mac keyboard',
+      'Set the Globe key to Do Nothing in System Settings → Keyboard. Enable Microphone and Accessibility in Privacy & Security.',
+    );
+  }
   async function rebind(field, value) {
     const previous = settings[field];
     settings[field] = value;
@@ -200,7 +216,9 @@ export function renderSettings(container, api) {
       ? 'Global shortcut unavailable. Try a different key or use the record button.'
       : windows
         ? 'Hold to dictate. Double-tap for hands-free recording and tap again to stop.'
-        : 'Press once to record and again to stop. Use Copy to transfer your text.';
+        : mac
+          ? 'Press once to start and again to stop in Voxa. For direct insertion, hold Fn alone.'
+          : 'Press once to record and again to stop. Use Copy to transfer your text.';
     if (selection) {
       const chord = 'Ctrl + Shift + ' + settings.key;
       selection.hint.textContent =
@@ -228,12 +246,14 @@ export function renderSettings(container, api) {
     element('p', 'Formatting varies by language. Verbatim preserves the original transcript.'),
   );
 
-  if (windows) {
+  if (windows || mac) {
     const profiles = section('profiles', 'App styles', 'sliders-horizontal');
     const { left } = row(
       profiles,
       'Automatic style overrides',
-      'Use an executable name such as Code.exe or Outlook.exe. Choose Automatic in Dictation to apply these styles.',
+      mac
+        ? 'Use an app name such as Mail or Notes. Choose Automatic in Dictation to apply these styles when using Fn.'
+        : 'Use an executable name such as Code.exe or Outlook.exe. Choose Automatic in Dictation to apply these styles.',
     );
     const fields = element('form', '', 'flex');
     const name = element('input');

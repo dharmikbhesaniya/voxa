@@ -9,6 +9,7 @@ export const defaults = {
   translate: false,
   selection: false,
   paste: false,
+  macFn: false,
   append: true,
   voiceCommands: true,
   punctuation: true,

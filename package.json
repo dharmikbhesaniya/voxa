@@ -1,6 +1,6 @@
 {
   "name": "voxa-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "productName": "Voxa Local",
   "description": "Private on-device dictation and editing for the desktop",
@@ -18,7 +18,8 @@
     "format": "prettier --single-quote --print-width 105 --write src desktop test scripts"
   },
   "dependencies": {
-    "@huggingface/transformers": "4.3.2"
+    "@huggingface/transformers": "4.3.2",
+    "koffi": "3.5.0"
   },
   "devDependencies": {
     "electron": "45.7.0",
@@ -40,6 +41,8 @@
       "NOTICE.txt"
     ],
     "asarUnpack": [
+      "node_modules/koffi/**",
+      "node_modules/@koromix/**",
       "node_modules/onnxruntime-node/**",
       "node_modules/@img/**",
       "node_modules/sharp/**"
@@ -55,7 +58,9 @@
       "target": [
         {
           "target": "zip",
-          "arch": ["arm64"]
+          "arch": [
+            "arm64"
+          ]
         }
       ],
       "category": "public.app-category.productivity",

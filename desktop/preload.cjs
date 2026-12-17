@@ -10,6 +10,7 @@ if (location.pathname === '/badge.html') {
     onShortcut: listen('shortcut'),
     onProgress: listen('progress'),
     onError: listen('error-message'),
+    onMacStatus: listen('mac-status'),
   };
   for (const name of [
     'init',
@@ -25,6 +26,9 @@ if (location.pathname === '/badge.html') {
     'show',
     'target',
     'paste',
+    'setupMac',
+    'ignoreMac',
+    'insertMac',
     'selection',
     'copy',
     'mic',

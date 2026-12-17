@@ -46,9 +46,19 @@ For one clip use `npm run bench -- clip_01.wav --reference transcript.txt --mode
 
 - The Linux x64 packaged app was exercised under Xvfb using a fresh profile and a separate profile with cached Base files. We tested startup, editing, undo, notes, dictionary, settings, cancellation, file transcription, simulated microphone audio through the worklet, history and word counts.
 - The Windows x64 build was cross-packaged. The helper compiled against .NET Framework 4.8. Executable architecture, native dependencies, application source and ZIP integrity were checked. Windows shortcuts, focus, clipboard restoration and insertion still require a live Windows test.
-- There was no physical microphone, macOS runtime, live Ollama model or paid reference service in these checks. Local writing requests were tested with mock responses. No signed installers have been released.
+- There was no physical microphone, macOS runtime, live Ollama model or paid reference service in these checks. Local writing requests were tested with mock responses. The Mac test package is signed ad hoc. There is no notarized installer.
 - Before enabling Windows paste, test a plain editor, a changed selection, another app gaining focus and clipboard restoration. Keep auto-paste off in sensitive contexts. Before relying on persistent notes, confirm that no keyring warning is shown and reopen a saved test note after restarting.
 
 ## Apple silicon test ZIP
 
-The v0.1.0 Mac test build targets arm64 and requires macOS 14 or later for the native ONNX runtime. It was cross-packaged on Linux from Electron 45.7.0 with locked Darwin arm64 dependencies, then signed ad hoc using rcodesign. Offline checks covered all 19 Mach-O files, nine bundle signatures, the ASAR header and source, the microphone usage message, the app icon and ZIP contents including framework links. These checks cannot establish Apple notarization, Gatekeeper approval or actual Mac behavior. Test startup, the microphone prompt, F8 toggle and a short offline dictation on macOS before relying on the app.
+The v0.2.0 test ZIP targets Apple silicon with macOS 14 or later. It was cross-packaged on Linux with Electron 45.7.0 and locked Darwin arm64 dependencies. Offline checks covered all 20 Mach-O binaries including Koffi, nine bundle signatures, 385 resource seals, the ASAR header and source files, the microphone usage message, ZIP integrity, executable permissions and framework links. The private download page was tested against the origin in Chromium. It recovered a failed request, paused and resumed the transfer, and saved a ZIP matching the SHA-256 checksum.
+
+The Fn controller tests cover opt-in, permission checks, taps, one insertion per hold, cancellation and locking. Mocked macOS API tests cover changes of focus and selection, protected inputs, error handling, Unicode and the clipboard-free insertion path. An Electron simulation on Linux used a fake microphone, real local Whisper Base and a simulated Mac destination to exercise dictation and cancellation. The macOS-only API loading test is skipped on Linux. These tests cannot establish Gatekeeper acceptance or compatibility with specific Mac apps.
+
+### Check on a Mac
+
+1. Follow the Fn setup in the [README](README.md#hold-fn-to-dictate-in-another-mac-app). Copy a short, harmless marker to the clipboard before starting.
+2. Hold Fn in the middle of a TextEdit sentence. Check that the indicator changes from Starting to Listening, then release after speaking. Confirm the result appears once at the caret, TextEdit stays active and the clipboard still contains the marker.
+3. Repeat with a selection in Notes and a regular text input in a browser. Check that unrelated text stays intact. Test a short Fn tap and Esc cancellation.
+4. While Voxa is working, switch to another app or move the cursor in a field that exposes its selection. Confirm that the new destination receives nothing and recover the transcript in Voxa. Use only dummy text for all tests.
+5. Turn off **Hold Fn to dictate** and verify Fn no longer starts recording. Confirm that F8 still toggles recording into Voxa if available.
