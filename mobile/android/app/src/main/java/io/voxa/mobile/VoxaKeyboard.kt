@@ -2,11 +2,10 @@ package io.voxa.mobile
 
 import android.Manifest
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -28,6 +27,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.roundToInt
 
@@ -43,7 +43,8 @@ class VoxaKeyboard : InputMethodService() {
     private lateinit var status: TextView
     private lateinit var mic: TextView
     private lateinit var language: TextView
-    private lateinit var cancel: TextView
+    private lateinit var shortcut: TextView
+    private lateinit var micTouch: MicTouch
     private lateinit var insert: TextView
     private lateinit var keys: LinearLayout
     private var compact = false
@@ -52,6 +53,15 @@ class VoxaKeyboard : InputMethodService() {
     private var start = -1
     private var end = -1
     private var session: Session? = null
+    private enum class Picker { SHORTCUT, LANGUAGE }
+    private var picker: Picker? = null
+    private val preferenceChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if ((key == "micShortcut" || key == "language") && ::keys.isInitialized && session == null) {
+            micTouch.reset()
+            render()
+            if (picker != null) drawKeys()
+        }
+    }
 
     private class Session(
         val input: InputConnection,
@@ -89,6 +99,7 @@ class VoxaKeyboard : InputMethodService() {
 
     // Drop ownership before calling the engine. Late callbacks after close cannot insert.
     private fun endSession(message: String? = null) {
+        if (::micTouch.isInitialized) micTouch.reset()
         val active = session
         session = null
         active?.review = null
@@ -106,7 +117,7 @@ class VoxaKeyboard : InputMethodService() {
     }
 
     private fun begin() {
-        if (session != null || !isInputViewShown) return
+        if (session != null || picker != null || !isInputViewShown || !currentInputStarted) return
         val info = currentInputEditorInfo ?: return
         val input = currentInputConnection ?: return
         if (!eligible(info)) return
@@ -142,7 +153,8 @@ class VoxaKeyboard : InputMethodService() {
             }
         })
         s.engine = engine
-        render("Starting microphone…")
+        // start() publishes its first status after claiming the recorder. Rendering
+        // before that would treat this press as a finished recording.
         engine.start()
     }
 
@@ -157,15 +169,6 @@ class VoxaKeyboard : InputMethodService() {
         if (!accepted) render("This editor could not accept dictation")
     }
 
-    private fun toggle() {
-        val active = session
-        when {
-            active == null -> begin()
-            active.engine?.listening == true -> active.engine?.stop()
-            else -> endSession("Cancelled")
-        }
-    }
-
     private fun openApp() {
         endSession()
         try {
@@ -177,6 +180,11 @@ class VoxaKeyboard : InputMethodService() {
     }
 
     override fun onEvaluateFullscreenMode() = false
+
+    override fun onCreate() {
+        super.onCreate()
+        Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceChanged)
+    }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         resetInput()
@@ -201,15 +209,17 @@ class VoxaKeyboard : InputMethodService() {
         candidatesStart: Int, candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (session != null && (newSelStart != start || newSelEnd != end ||
-                oldSelStart != newSelStart || oldSelEnd != newSelEnd)) {
-            endSession("Cursor moved. Dictation cancelled.")
+        if (newSelStart != start || newSelEnd != end ||
+                oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
+            if (session != null) endSession("Cursor moved. Dictation cancelled.")
+            else if (::micTouch.isInitialized) micTouch.reset()
         }
         start = newSelStart
         end = newSelEnd
     }
 
     private fun resetInput() {
+        picker = null
         stopDelete()
         endSession()
     }
@@ -230,6 +240,7 @@ class VoxaKeyboard : InputMethodService() {
     }
 
     override fun onDestroy() {
+        Prefs.preferences(this).unregisterOnSharedPreferenceChangeListener(preferenceChanged)
         resetInput()
         super.onDestroy()
     }
@@ -244,7 +255,7 @@ class VoxaKeyboard : InputMethodService() {
         background = RippleDrawable(ColorStateList.valueOf(0x33ffffff), shape, null)
     }
 
-    private fun button(label: String, description: String, size: Int, color: Int, click: () -> Unit) =
+    private fun button(label: String, description: String, size: Int, color: Int, click: (() -> Unit)? = null) =
         TextView(this).apply {
             text = label
             contentDescription = description
@@ -256,7 +267,7 @@ class VoxaKeyboard : InputMethodService() {
             includeFontPadding = false
             isFocusable = false
             fill(color)
-            setOnClickListener { click() }
+            if (click != null) setOnClickListener { click() }
         }
 
     private fun LinearLayout.cell(view: View, weight: Float, gap: Int = 2) {
@@ -272,8 +283,18 @@ class VoxaKeyboard : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
+        resetInput()
         compact = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val root = LinearLayout(this).apply {
+        val root = object : LinearLayout(this) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                // Send extra fingers to the original toolbar button for cancellation.
+                // Keep normal two-thumb input when the first touch is on a typing key.
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    isMotionEventSplittingEnabled = event.y >= getChildAt(0).bottom
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             setBackgroundColor(pine)
@@ -284,43 +305,25 @@ class VoxaKeyboard : InputMethodService() {
                 insets
             }
         }
-        val controls = root.row(if (compact) 40 else 50)
-        val brand = object : View(this) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                strokeCap = Paint.Cap.ROUND
-                color = mint
-            }
-            override fun onDraw(canvas: Canvas) {
-                val unit = minOf(width, height) * 0.113f
-                paint.strokeWidth = unit * 0.61f
-                floatArrayOf(1f, 1.9f, 2.8f, 1.45f, 2f).forEachIndexed { i, amplitude ->
-                    val x = width / 2f + (i - 2) * unit * 1.13f
-                    canvas.drawLine(x, height / 2f - unit * amplitude, x, height / 2f + unit * amplitude, paint)
-                }
-            }
-        }.apply {
-            contentDescription = "Open Voxa settings"
-            setOnClickListener { openApp() }
+        val controls = root.row(if (compact) 40 else 52).apply {
+            isMotionEventSplittingEnabled = false
         }
-        controls.cell(brand, 1.2f)
-        language = button("", "Change language", 13, toolColor) {
-            if (session == null) {
-                Prefs.cycleLanguage(this)
-                render()
-            }
+        shortcut = button("", "", 14, toolColor) {
+            if (session != null) endSession("Cancelled") else togglePicker(Picker.SHORTCUT)
         }
+        controls.cell(shortcut, 3.4f)
+        language = button("", "Change language", 13, toolColor) { togglePicker(Picker.LANGUAGE) }
         controls.cell(language, 3.3f)
-        mic = button("Hold to talk", "Start dictation", 15, mint) { toggle() }.apply {
+        mic = button("", "Start dictation", 15, mint).apply {
             typeface = Typeface.DEFAULT_BOLD
-            setOnTouchListener(MicGesture())
         }
-        controls.cell(mic, 5f)
-        cancel = button("×", "Cancel dictation", 26, toolColor) { endSession("Cancelled") }
-        controls.cell(cancel, 1.4f)
+        micTouch = MicTouch(mic, { session?.engine?.listening == true }, ::begin,
+            { session?.engine?.stop() }, { endSession("Cancelled") })
+        controls.cell(mic, 4.5f)
         insert = button("Insert", "Insert transcript", 14, mint) {
             session?.let { s -> s.review?.let { deliver(s, it) } }
         }.apply { setTextColor(pine) }
-        controls.cell(insert, 3f)
+        controls.cell(insert, 4.5f)
         status = TextView(this).apply {
             setSingleLine()
             ellipsize = TextUtils.TruncateAt.END
@@ -345,28 +348,35 @@ class VoxaKeyboard : InputMethodService() {
         val listening = active?.engine?.listening == true
         val ready = permitted()
         val name = Prefs.language(this)
-        language.text = "$name  ›"
+        val mode = Prefs.shortcut(this)
+        shortcut.text = if (active == null) "Shortcut ▾" else "Cancel"
+        shortcut.contentDescription = if (active == null) "Mic shortcut, ${mode.title}. Change shortcut"
+            else "Cancel dictation"
+        shortcut.setTextColor(if (active == null) mint else peach)
+        language.text = "$name ▾"
         language.contentDescription = "Change language, currently $name"
         language.isEnabled = active == null
         language.alpha = if (active == null) 1f else .65f
-        cancel.visibility = if (active == null) View.GONE else View.VISIBLE
         insert.visibility = if (review) View.VISIBLE else View.GONE
         mic.visibility = if (review) View.GONE else View.VISIBLE
-        mic.isEnabled = allowed
+        mic.isEnabled = allowed && picker == null && (active == null || listening)
+        if (!mic.isEnabled) micTouch.reset()
         mic.text = when {
+            picker != null -> "Choose below"
             !allowed -> "Typing only"
             !ready -> "Allow mic"
+            listening && mode == MicShortcut.HOLD && mic.isPressed -> "Release to end"
             listening -> "●  Stop"
-            active != null -> "Cancel"
-            else -> "Hold to talk"
+            active != null -> "Working…"
+            else -> mode.title
         }
-        mic.contentDescription = mic.text
+        mic.contentDescription = if (listening) "Stop and transcribe" else mic.text
         mic.fill(when {
-            !allowed -> toolColor
+            !mic.isEnabled -> toolColor
             listening -> peach
             else -> mint
         }, 12)
-        mic.setTextColor(if (allowed) pine else pale)
+        mic.setTextColor(if (mic.isEnabled) pine else pale)
         val statusLines = if (review) 3 else 1
         if (status.maxLines != statusLines) {
             status.setSingleLine(!review)
@@ -380,49 +390,57 @@ class VoxaKeyboard : InputMethodService() {
             status.scrollTo(0, 0)
         }
         status.text = message ?: when {
+            picker == Picker.SHORTCUT -> "Mic shortcut for the app and keyboard"
+            picker == Picker.LANGUAGE -> "Choose a dictation language"
             !allowed -> "Voice input is off for this field"
             !ready -> "Tap Allow mic to set up Voxa"
-            else -> "Tap for hands-free  ·  Hold and release to dictate"
+            else -> mode.hint
         }
     }
 
-    private inner class MicGesture : View.OnTouchListener {
-        private var started: Session? = null
-        private var existing: Session? = null
+    private fun togglePicker(which: Picker) {
+        if (session != null) return
+        micTouch.reset()
+        picker = if (picker == which) null else which
+        render()
+        drawKeys()
+    }
 
-        override fun onTouch(view: View, event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    if (!view.isEnabled) return false
-                    existing = session
-                    if (existing == null) begin()
-                    started = session
-                    view.isPressed = true
+    // Keep the input connection and keyboard height unchanged while picking an option.
+    private fun drawPicker(which: Picker, height: Int) {
+        val modes = MicShortcut.entries
+        val isMode = which == Picker.SHORTCUT
+        val options = if (isMode) modes.map { it.title } else Prefs.languageNames
+        val current = if (isMode) Prefs.shortcut(this).title else Prefs.language(this)
+        val columns = if (isMode) 1 else 2
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var selectedRow = 0
+        for ((i, labels) in options.chunked(columns).withIndex()) {
+            val line = list.row(height)
+            for ((j, label) in labels.withIndex()) {
+                val checked = label == current
+                if (checked) selectedRow = i
+                val choice = button(if (checked) "✓  $label" else label, label, 15,
+                    if (checked) mint else keyColor) {
+                    if (picker != which || session != null) return@button
+                    togglePicker(which)
+                    if (isMode) Prefs.setShortcut(this, modes[i * columns + j])
+                    else Prefs.setLanguage(this, label)
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    if (event.y < -dp(18) || event.y > view.height + dp(18) ||
-                        event.x < -dp(30) || event.x > view.width * 1.33f + dp(12)) discard(view)
-                }
-                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> discard(view)
-                MotionEvent.ACTION_UP -> {
-                    view.isPressed = false
-                    val pressed = started
-                    started = null
-                    if (pressed != null && session === pressed &&
-                        (existing != null || event.eventTime - event.downTime >= 400)) {
-                        toggle()
-                    }
-                    existing = null
-                }
+                choice.isSelected = checked
+                if (checked) choice.setTextColor(pine)
+                line.cell(choice, 1f)
             }
-            return true
+            if (labels.size < columns) line.cell(View(this), 1f)
         }
-
-        private fun discard(view: View) {
-            view.isPressed = false
-            if (started != null && session === started) endSession("Cancelled")
-            existing = null
-            started = null
+        val scroller = ScrollView(this).apply {
+            addView(list)
+            post { scrollTo(0, dp((selectedRow - 1).coerceAtLeast(0) * height)) }
+        }
+        keys.addView(scroller, ViewGroup.LayoutParams.MATCH_PARENT, dp(height) * 3)
+        keys.row(height).apply {
+            cell(button("Back", "Back to typing", 14, toolColor) { togglePicker(which) }, 1f)
+            cell(button("Open Voxa", "Open Voxa", 14, toolColor) { openApp() }, 1f)
         }
     }
 
@@ -463,6 +481,7 @@ class VoxaKeyboard : InputMethodService() {
         stopDelete()
         keys.removeAllViews()
         val height = if (compact) 36 else 48
+        picker?.let { return drawPicker(it, height) }
         val rows = when {
             !symbols -> listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
             !shifted -> listOf("1234567890", "@#\$%&-+()", "!?'/\":;")

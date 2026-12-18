@@ -12,10 +12,14 @@ object Prefs {
     fun language(context: Context): String =
         preferences(context).getString("language", null)?.takeIf { it in languages } ?: "English"
     fun code(context: Context) = languages.getValue(language(context))
-    fun cycleLanguage(context: Context): String {
-        val names = languages.keys.toList()
-        val next = names[(names.indexOf(language(context)) + 1) % names.size]
-        preferences(context).edit().putString("language", next).apply()
-        return next
+    val languageNames get() = languages.keys.toList()
+    fun setLanguage(context: Context, name: String) {
+        require(name in languages)
+        preferences(context).edit().putString("language", name).apply()
+    }
+    internal fun shortcut(context: Context) =
+        MicShortcut.fromStored(preferences(context).getString("micShortcut", null))
+    internal fun setShortcut(context: Context, shortcut: MicShortcut) {
+        preferences(context).edit().putString("micShortcut", shortcut.name).apply()
     }
 }

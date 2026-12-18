@@ -137,7 +137,7 @@ class Dictation(
             samples = data
             if (request.cancelled) return
             if (data.size < RATE / 3) {
-                error = "Hold a little longer to dictate"
+                error = "Recording too short. Speak a little longer."
                 return
             }
             if (!hasSignal(data)) return

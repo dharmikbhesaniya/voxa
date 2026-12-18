@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -32,6 +33,8 @@ class MainActivity : Activity() {
     private lateinit var recorder: Dictation
     private lateinit var editor: EditText
     private lateinit var language: TextView
+    private lateinit var shortcut: TextView
+    private lateinit var micTouch: MicTouch
     private lateinit var voice: HomeVoice
     private lateinit var state: TextView
     private lateinit var cancel: TextView
@@ -42,6 +45,9 @@ class MainActivity : Activity() {
     private var lastSetup = ""
     private var settingsSheet: AlertDialog? = null
     private var originalSelection: IntRange = 0..0
+    private val preferenceChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "micShortcut" || key == "language") refreshChoices()
+    }
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,8 +61,9 @@ class MainActivity : Activity() {
             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(lightBars, lightBars)
 
-        val page = column()
+        val page = column().apply { isMotionEventSplittingEnabled = false }
         val scroll = ScrollView(this).apply {
+            isMotionEventSplittingEnabled = false
             setBackgroundColor(homePaper)
             clipToPadding = false
             addView(page, MATCH_PARENT, WRAP_CONTENT)
@@ -109,6 +116,7 @@ class MainActivity : Activity() {
         }
 
     private fun studio() = column().apply {
+        isMotionEventSplittingEnabled = false
         background = panel(Color.rgb(14, 62, 57), 26)
         setPadding(dp(16), dp(12), dp(16), dp(18))
         addView(row().apply {
@@ -121,41 +129,62 @@ class MainActivity : Activity() {
             addView(label("ON DEVICE", 11, homeMint, 620).apply { letterSpacing = 0.13f }, flex())
             addView(timer, flex())
             language = action("") {
-                Prefs.cycleLanguage(this@MainActivity)
-                refreshLanguage()
+                val names = Prefs.languageNames
+                choose("Dictation language", names, names.indexOf(Prefs.language(this@MainActivity))) {
+                    Prefs.setLanguage(this@MainActivity, names[it])
+                }
             }.apply {
                 setTextColor(Color.WHITE)
                 background = touch(0x1bffffff, 18)
             }
             addView(language)
         })
-        voice = HomeVoice(this@MainActivity).apply {
-            isFocusable = true
-            setOnClickListener {
-                when {
-                    recorder.listening -> recorder.stop()
-                    recorder.busy -> Unit
-                    !allowed() -> requestMic()
-                    else -> {
-                        val start = editor.selectionStart
-                        val end = editor.selectionEnd
-                        originalSelection = if (start < 0 || end < 0) editor.length()..editor.length()
-                            else minOf(start, end)..maxOf(start, end)
-                        editor.clearFocus()
-                        input.hideSoftInputFromWindow(editor.windowToken, 0)
-                        recorder.start()
-                    }
-                }
-            }
-        }
+        voice = HomeVoice(this@MainActivity).apply { isFocusable = true }
+        micTouch = MicTouch(voice, { recorder.listening }, ::begin, { recorder.stop() }, { recorder.cancel() })
         addView(voice, MATCH_PARENT, dp(110))
-        state = label("", 20, Color.WHITE, 600).apply {
+        state = label("", 17, Color.WHITE, 600).apply {
             gravity = Gravity.CENTER
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         addView(state, block(4))
+        shortcut = action("") {
+            val modes = MicShortcut.entries
+            choose("Mic shortcut", modes.map { it.title }, Prefs.shortcut(this@MainActivity).ordinal) {
+                Prefs.setShortcut(this@MainActivity, modes[it])
+            }
+        }.apply {
+            setTextColor(homeMint)
+            background = touch(0x1bffffff, 18)
+        }
+        addView(shortcut, block(10))
         cancel = action("Cancel") { recorder.cancel() }.apply { setTextColor(homeMint) }
-        addView(cancel)
+        addView(cancel, block(10))
+    }
+
+    private fun choose(title: String, choices: List<String>, selected: Int, save: (Int) -> Unit) {
+        settingsSheet = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(choices.toTypedArray(), selected) { dialog, index ->
+                save(index)
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun begin() {
+        if (recorder.busy) return
+        if (!allowed()) {
+            requestMic()
+            return
+        }
+        val start = editor.selectionStart
+        val end = editor.selectionEnd
+        originalSelection = if (start < 0 || end < 0) editor.length()..editor.length()
+            else minOf(start, end)..maxOf(start, end)
+        editor.clearFocus()
+        input.hideSoftInputFromWindow(editor.windowToken, 0)
+        recorder.start()
     }
 
     private fun scratchpad() = column().apply {
@@ -214,6 +243,7 @@ class MainActivity : Activity() {
 
     private fun status(message: String) {
         val idle = !recorder.busy && !recorder.listening
+        if (!recorder.listening) micTouch.reset()
         voice.display(recorder.listening, recorder.busy)
         if (recorder.listening && timer.visibility != View.VISIBLE) {
             timer.base = SystemClock.elapsedRealtime()
@@ -224,14 +254,19 @@ class MainActivity : Activity() {
             timer.visibility = View.GONE
         }
         cancel.visibility = if (idle) View.GONE else View.VISIBLE
+        shortcut.visibility = if (idle) View.VISIBLE else View.GONE
         language.visibility = if (idle) View.VISIBLE else View.GONE
         editor.isEnabled = idle
         options.isEnabled = idle
         erase.isEnabled = idle
         setup.visibility = if (idle) View.VISIBLE else View.GONE
         state.text = when (message) {
-            "Ready" -> "Tap to dictate"
-            "Listening…" -> "Listening · Tap to finish"
+            "Ready" -> Prefs.shortcut(this).hint
+            "Listening…" -> when (Prefs.shortcut(this)) {
+                MicShortcut.HOLD -> if (voice.isPressed) "Listening · Release to finish" else "Listening · Tap to finish"
+                MicShortcut.TAP -> "Listening · Tap to finish"
+                MicShortcut.BOTH -> "Listening…"
+            }
             else -> message
         }
     }
@@ -264,10 +299,14 @@ class MainActivity : Activity() {
         else Toast.makeText(this, "You can still type without microphone access.", Toast.LENGTH_LONG).show()
     }
 
-    private fun refreshLanguage() {
+    private fun refreshChoices() {
         val selected = Prefs.language(this)
-        language.text = "$selected  ↻"
-        language.contentDescription = "$selected. Switch dictation language"
+        language.text = "$selected  ▾"
+        language.contentDescription = "Dictation language, $selected"
+        val mode = Prefs.shortcut(this)
+        shortcut.text = "Shortcut  ·  ${mode.title}  ▾"
+        shortcut.contentDescription = "Mic shortcut, ${mode.title}. Change shortcut"
+        if (!recorder.busy) status("Ready")
     }
 
     private fun updateSetup() {
@@ -334,21 +373,31 @@ class MainActivity : Activity() {
         settingsSheet = homeSettings()
     }
 
+    override fun onStart() {
+        super.onStart()
+        Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceChanged)
+        refreshChoices()
+    }
+
+    override fun onStop() {
+        Prefs.preferences(this).unregisterOnSharedPreferenceChangeListener(preferenceChanged)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
-        refreshLanguage()
         updateSetup()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && ::setup.isInitialized) {
-            refreshLanguage()
             updateSetup()
         }
     }
 
     override fun onPause() {
+        micTouch.reset()
         if (recorder.busy || recorder.listening) recorder.cancel()
         super.onPause()
     }
