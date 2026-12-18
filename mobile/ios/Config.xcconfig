@@ -1,0 +1,3 @@
+VOXA_ID = io.github.dharmikbhesaniya.voxa.mobile
+#include? "Local.xcconfig"
+VOXA_GROUP = group.$(VOXA_ID)

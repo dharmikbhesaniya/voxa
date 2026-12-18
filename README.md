@@ -2,6 +2,13 @@
 
 Dictate, edit, and keep notes on your own computer. This experimental desktop app runs Whisper on the CPU. Core dictation has no subscription, account, API key, paid inference service, or word quota. You provide the computer, disk space and initial downloads.
 
+## Mobile test builds
+
+- **[Android 13+ on ARM64](mobile/android/README.md)** includes a native voice keyboard and offline Whisper Base. Enable the keyboard in Voxa, switch to it in a note, hold to speak and release to insert. The Android guide covers APK installation, checksums and building from source.
+- **[iOS 18+ prototype](mobile/ios/README.md)** uses supported on-device Apple speech recognition in the app. Stage a transcript, switch to the Voxa keyboard in another app, and tap Insert within 90 seconds. Building requires Xcode and signing on a Mac.
+
+The phone projects live under `mobile/`. The commands below are for the desktop app.
+
 ## Start here
 
 ### Mac with Apple silicon
@@ -95,4 +102,4 @@ History, usage statistics, selection commands, Fn dictation, paste and the writi
 
 This branch is an independent desktop implementation in [dharmikbhesaniya/voxa](https://github.com/dharmikbhesaniya/voxa), a fork of [bennettc1213/voxa](https://github.com/bennettc1213/voxa). The earlier client, marketing page and release links remain in Git history. No rights to redistribute inherited assets or code are assumed. See `NOTICE.txt` for icon attribution. Review third-party terms and signing before public distribution.
 
-This build has no mobile keyboard, team administration, cloud synchronization, IDE extension, automatic screen reading or enterprise controls. There has been no controlled comparison with Wispr Flow. Use the benchmark and a hands-on platform test before relying on it.
+Team administration, cloud synchronization, IDE extensions, automatic screen reading and enterprise controls are outside this build. There has been no controlled comparison with Wispr Flow. Use the benchmark and a hands-on platform test before relying on it.

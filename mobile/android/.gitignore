@@ -1,0 +1,13 @@
+.gradle/
+.idea/
+.cxx/
+build/
+local.properties
+vendor/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.iml
+app/src/main/assets/*.bin
+app/src/main/assets/*.part
