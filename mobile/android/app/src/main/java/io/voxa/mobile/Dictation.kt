@@ -60,7 +60,7 @@ private object Model {
     }
 }
 
-/** Main-thread API shared by the foreground activity and visible input method. */
+/** One recorder shared by the dashboard, keyboard and explicit volume-button holds. */
 class Dictation(
     context: Context,
     private val onStatus: (String) -> Unit,

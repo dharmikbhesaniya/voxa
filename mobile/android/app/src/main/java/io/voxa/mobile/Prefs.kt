@@ -22,4 +22,11 @@ object Prefs {
     internal fun setShortcut(context: Context, shortcut: MicShortcut) {
         preferences(context).edit().putString("micShortcut", shortcut.name).apply()
     }
+    internal fun volumeKey(context: Context): VolumeKey {
+        val key = preferences(context).getString("volumeKey", null)
+        return VolumeKey.entries.firstOrNull { it.name == key } ?: VolumeKey.OFF
+    }
+    internal fun setVolumeKey(context: Context, value: VolumeKey) {
+        preferences(context).edit().putString("volumeKey", value.name).apply()
+    }
 }

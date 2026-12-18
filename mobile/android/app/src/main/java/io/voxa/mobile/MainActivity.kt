@@ -39,6 +39,10 @@ class MainActivity : Activity() {
     private lateinit var state: TextView
     private lateinit var cancel: TextView
     private lateinit var timer: Chronometer
+    private lateinit var volumeChoices: Map<VolumeKey, TextView>
+    private lateinit var volumeState: TextView
+    private lateinit var volumeHint: TextView
+    private lateinit var volumeAction: TextView
     private lateinit var setup: LinearLayout
     private lateinit var options: TextView
     private lateinit var erase: TextView
@@ -47,7 +51,9 @@ class MainActivity : Activity() {
     private var originalSelection: IntRange = 0..0
     private val preferenceChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "micShortcut" || key == "language") refreshChoices()
+        if (key == "volumeKey") refreshVolume()
     }
+    private val shortcutChanged: () -> Unit = { refreshVolume() }
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,6 +90,7 @@ class MainActivity : Activity() {
             options = action("Settings") { showPreferences() }
             addView(options)
         })
+        page.addView(volumeShortcut(), block(14))
         page.addView(studio(), block(14))
         setup = column().apply {
             background = panel(Color.WHITE, 20, homeLine)
@@ -114,6 +121,120 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
             isFocusable = true
         }
+
+    private fun volumeShortcut() = column().apply {
+        background = panel(Color.WHITE, 20, homeLine)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+        addView(row().apply {
+            addView(label("Volume shortcut", 18, homeInk, 640), flex())
+            volumeState = label("", 13, homeAccent, 600).apply {
+                setPadding(dp(8), 0, 0, 0)
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+            addView(volumeState)
+        })
+        addView(row().apply {
+            background = panel(homeSoft, 16)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            volumeChoices = VolumeKey.entries.associateWith { key ->
+                val choice = action(key.title) {
+                    if (key != Prefs.volumeKey(this@MainActivity)) {
+                        ShortcutService.stop(this@MainActivity)
+                        Prefs.setVolumeKey(this@MainActivity, key)
+                    }
+                }.apply { setPadding(dp(3), dp(6), dp(3), dp(6)) }
+                val width = when (key) {
+                    VolumeKey.OFF -> .6f
+                    VolumeKey.UP -> 1f
+                    VolumeKey.DOWN -> 1.2f
+                }
+                addView(choice, LinearLayout.LayoutParams(0, WRAP_CONTENT, width))
+                choice
+            }
+        }, block(12))
+        volumeHint = label("", 14, homeMuted)
+        addView(volumeHint, block(10))
+        volumeAction = action("") {}.apply {
+            background = touch(homePine, 14)
+            setTextColor(Color.WHITE)
+        }
+        addView(volumeAction, block(12))
+    }
+
+    private fun refreshVolume() {
+        val selected = Prefs.volumeKey(this)
+        val active = ShortcutService.running
+        val mic = allowed()
+        val notifications = ShortcutService.notificationsAllowed(this)
+        val connected = VolumeShortcut.connected
+        for ((key, choice) in volumeChoices) {
+            choice.isSelected = key == selected
+            choice.background = touch(if (choice.isSelected) homePine else Color.TRANSPARENT, 13)
+            choice.setTextColor(if (choice.isSelected) Color.WHITE else homePine)
+        }
+        volumeState.text = when {
+            active -> "Active"
+            selected == VolumeKey.OFF -> "Off"
+            mic && notifications && connected -> "Ready"
+            else -> "Set up"
+        }
+        fun next(hint: String, title: String, click: () -> Unit) {
+            volumeHint.text = hint
+            volumeAction.visibility = View.VISIBLE
+            volumeAction.isEnabled = active || !recorder.busy
+            volumeAction.text = title
+            volumeAction.setOnClickListener { click() }
+        }
+        when {
+            active -> next("You can close Voxa. Tap a text field, hold ${selected.title} until you see " +
+                "Listening, speak and release. A quick press adjusts volume.", "Stop") {
+                ShortcutService.stop(this)
+            }
+            selected == VolumeKey.OFF -> {
+                volumeHint.text = if (connected)
+                    "The shortcut is off. You can also turn off Voxa volume shortcut in Accessibility."
+                else "Choose a button to dictate in other apps with your usual keyboard."
+                volumeAction.visibility = View.GONE
+            }
+            !mic -> next("Allow microphone access to dictate on this phone.",
+                "Allow microphone", ::requestMic)
+            !notifications -> next("The ongoing notification shows when Voxa is listening and lets you " +
+                "stop the shortcut.", "Allow notifications", ::requestNotifications)
+            !connected -> next("Enable Voxa volume shortcut to use the button with your current keyboard.",
+                "Set up Accessibility", ::explainAccessibility)
+            else -> next("The shortcut stays available after you close Voxa. Hold ${selected.title} " +
+                "for about half a second to start speaking.", "Start shortcut") {
+                ShortcutService.start(this)
+            }
+        }
+    }
+
+    private fun requestNotifications() {
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val asked = Prefs.preferences(this).getBoolean("notificationsAsked", false)
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED ||
+            (asked && !shouldShowRequestPermissionRationale(permission))) {
+            launch(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        } else {
+            requestPermissions(arrayOf(permission), 42)
+        }
+    }
+
+    private fun explainAccessibility() {
+        settingsSheet = AlertDialog.Builder(this)
+            .setTitle("Use the volume shortcut?")
+            .setMessage("Android Accessibility supplies key events and information about the focused " +
+                "text field. Voxa acts only on the selected volume button to insert speech at your " +
+                "cursor. It does not retrieve screen content or keep a text or keystroke history.\n\n" +
+                "After you start the shortcut, holding the button activates the microphone. Speech " +
+                "recognition runs on this phone. Stop the shortcut from its ongoing notification.\n\n" +
+                "Enable Voxa volume shortcut in Accessibility, then return here and tap Start shortcut.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Open Accessibility") { _, _ ->
+                launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }.show()
+    }
 
     private fun studio() = column().apply {
         isMotionEventSplittingEnabled = false
@@ -149,7 +270,7 @@ class MainActivity : Activity() {
         addView(state, block(4))
         shortcut = action("") {
             val modes = MicShortcut.entries
-            choose("Mic shortcut", modes.map { it.title }, Prefs.shortcut(this@MainActivity).ordinal) {
+            choose("Mic gesture", modes.map { it.title }, Prefs.shortcut(this@MainActivity).ordinal) {
                 Prefs.setShortcut(this@MainActivity, modes[it])
             }
         }.apply {
@@ -259,6 +380,8 @@ class MainActivity : Activity() {
         editor.isEnabled = idle
         options.isEnabled = idle
         erase.isEnabled = idle
+        volumeChoices.values.forEach { it.isEnabled = idle }
+        volumeAction.isEnabled = idle || ShortcutService.running
         setup.visibility = if (idle) View.VISIBLE else View.GONE
         state.text = when (message) {
             "Ready" -> Prefs.shortcut(this).hint
@@ -292,6 +415,11 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 42) {
+            Prefs.preferences(this).edit().putBoolean("notificationsAsked", true).apply()
+            refreshVolume()
+            return
+        }
         if (code != 41) return
         Prefs.preferences(this).edit().putBoolean("micAsked", !allowed()).apply()
         updateSetup()
@@ -304,12 +432,13 @@ class MainActivity : Activity() {
         language.text = "$selected  ▾"
         language.contentDescription = "Dictation language, $selected"
         val mode = Prefs.shortcut(this)
-        shortcut.text = "Shortcut  ·  ${mode.title}  ▾"
-        shortcut.contentDescription = "Mic shortcut, ${mode.title}. Change shortcut"
+        shortcut.text = "Mic gesture  ·  ${mode.title}  ▾"
+        shortcut.contentDescription = "Mic gesture, ${mode.title}. Change gesture"
         if (!recorder.busy) status("Ready")
     }
 
     private fun updateSetup() {
+        refreshVolume()
         val mic = allowed()
         val ids = input.enabledInputMethodList.filter { it.packageName == packageName }.map { it.id }
         val enabled = ids.isNotEmpty()
@@ -318,47 +447,29 @@ class MainActivity : Activity() {
         if (lastSetup == snapshot) return
         lastSetup = snapshot
         setup.removeAllViews()
-        if (mic && selected) {
-            setup.addView(row().apply {
-                addView(label("Voxa keyboard active", 15, homePine, 570), flex())
-                addView(action("Switch") { input.showInputMethodPicker() })
-            })
-            return
-        }
         setup.addView(row().apply {
-            addView(label("Set up Voxa", 18, homeInk, 640), flex())
-            addView(label(listOf(mic, enabled, selected).count { it }.toString() + " of 3", 13,
-                homeMuted, 500).apply { setPadding(dp(10), dp(9), dp(10), dp(9)) })
+            val title = if (selected) "Voxa keyboard active" else "Voxa keyboard · Optional"
+            addView(label(title, 15, homePine, 570), flex())
+            if (enabled) addView(action("Switch") { input.showInputMethodPicker() })
+            else addView(action("Enable") { explainKeyboard() })
         })
-        fun step(number: Int, title: String, done: Boolean, button: String, click: () -> Unit) {
-            setup.addView(row().apply {
-                addView(label(if (done) "✓" else number.toString(), 13, homeAccent, 600).apply {
-                    background = panel(homeSoft, 14)
-                    gravity = Gravity.CENTER
-                }, dp(26), dp(26))
-                addView(label(title, 14, homeInk, 500).apply {
-                    setPadding(dp(10), dp(7), dp(4), dp(7))
-                }, flex())
-                addView(if (done) label("Done", 13, homeMuted).apply {
-                    minHeight = dp(48)
-                    setPadding(dp(12), 0, dp(12), 0)
-                } else action(button, click))
-            })
-        }
-        step(1, "Microphone access", mic, "Allow", ::requestMic)
-        step(2, "Voxa keyboard", enabled, "Enable") {
-            AlertDialog.Builder(this)
-                .setTitle("Enable Voxa keyboard")
-                .setMessage("Android shows a warning for every new keyboard because keyboards handle what you type. Voxa processes speech locally and keeps no keystroke history. Turn on Voxa, then return here to select it.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Keyboard settings") { _, _ ->
-                    launch(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                }.show()
-        }
-        step(3, "Choose keyboard", selected, "Switch") {
-            if (enabled) input.showInputMethodPicker()
-            else Toast.makeText(this, "Enable Voxa in keyboard settings first.", Toast.LENGTH_LONG).show()
-        }
+        if (enabled && !mic) setup.addView(row().apply {
+            addView(label("Microphone access", 14, homeInk, 500), flex())
+            addView(action("Allow", ::requestMic))
+        })
+    }
+
+    private fun explainKeyboard() {
+        settingsSheet = AlertDialog.Builder(this)
+            .setTitle("Enable Voxa keyboard")
+            .setMessage("The volume shortcut works with your current keyboard. Android shows a warning " +
+                "for every new keyboard because keyboards handle what you type. Voxa processes speech " +
+                "locally and keeps no keystroke history. To use Voxa as your keyboard, turn it on, " +
+                "then return and tap Switch.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Keyboard settings") { _, _ ->
+                launch(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+            }.show()
     }
 
     private fun launch(intent: Intent) {
@@ -366,6 +477,8 @@ class MainActivity : Activity() {
             startActivity(intent)
         } catch (_: android.content.ActivityNotFoundException) {
             Toast.makeText(this, "Open your phone’s Settings to change this.", Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "This device restricts access to that setting.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -376,10 +489,12 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceChanged)
+        ShortcutState.add(shortcutChanged)
         refreshChoices()
     }
 
     override fun onStop() {
+        ShortcutState.remove(shortcutChanged)
         Prefs.preferences(this).unregisterOnSharedPreferenceChangeListener(preferenceChanged)
         super.onStop()
     }
