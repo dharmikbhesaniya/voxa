@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -32,8 +33,10 @@ class VolumeShortcut : AccessibilityService() {
 
     private class Press(
         val hold: VolumeHold,
+        val target: EditorTarget,
         val input: InputMethod.AccessibilityInputConnection,
     ) {
+        var waitingForService = false
         var engine: Dictation? = null
     }
 
@@ -49,20 +52,36 @@ class VolumeShortcut : AccessibilityService() {
     private var selectionEnd = -1
     // Keep ownership through key-up even if the editor changes mid-press.
     private var heldDevice: Int? = null
-    private val stateChanged: () -> Unit = { configure() }
-    private val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) { discard() }
+    private val stateChanged: () -> Unit = {
+        configure()
+        val p = press
+        if (p != null && p.waitingForService) {
+            when {
+                ShortcutService.needsResume -> discard()
+                ShortcutService.foreground -> startRecording(p)
+            }
+        }
+    }
+    private val systemChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) discard()
+            else if (!ShortcutService.notificationsAllowed(context)) ShortcutService.stop(context)
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
-        registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+        registerReceiver(systemChanges, IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED)
+            addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED)
+        }, RECEIVER_NOT_EXPORTED)
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         connected = true
         ShortcutState.add(stateChanged)
+        ShortcutService.restore(this)
         ShortcutState.changed()
     }
 
@@ -152,7 +171,7 @@ class VolumeShortcut : AccessibilityService() {
         val target = target() ?: return false
         // Android returns a fresh connection wrapper for each getter. Keep the original.
         val connection = inputMethod?.currentInputConnection ?: return false
-        press = Press(VolumeHold(target, event.downTime), connection)
+        press = Press(VolumeHold(target, event.downTime), target, connection)
         heldDevice = event.deviceId
         // System volume chords can delay dispatch. Use the original event clock.
         main.postDelayed(begin, (event.downTime + VolumeHold.DELAY_MS - SystemClock.uptimeMillis())
@@ -165,6 +184,22 @@ class VolumeShortcut : AccessibilityService() {
         if (!p.hold.begin(SystemClock.uptimeMillis(), target())) {
             discard()
             return@Runnable
+        }
+        main.postDelayed(missingRelease, 62_000)
+        if (ShortcutService.foreground) startRecording(p)
+        else {
+            p.waitingForService = true
+            ShortcutService.prepare(this)
+        }
+    }
+
+    private fun startRecording(p: Press) {
+        p.waitingForService = false
+        // The first hold after unlock can require an asynchronous promotion.
+        // A released button or a changed editor must never trigger late capture.
+        if (heldDevice == null || p.target != target()) {
+            discard()
+            return
         }
         val engine = Dictation(this, { message ->
             if (press === p) {
@@ -191,7 +226,6 @@ class VolumeShortcut : AccessibilityService() {
             }
         })
         p.engine = engine
-        main.postDelayed(missingRelease, 62_000)
         engine.start()
     }
 
@@ -211,7 +245,7 @@ class VolumeShortcut : AccessibilityService() {
                     toast("Android blocked the volume change.")
                 }
             }
-            VolumeHold.Release.TRANSCRIBE -> p.engine?.stop()
+            VolumeHold.Release.TRANSCRIBE -> p.engine?.stop() ?: discard()
             VolumeHold.Release.DISCARD -> discard()
             VolumeHold.Release.IGNORE -> Unit
         }
@@ -239,7 +273,7 @@ class VolumeShortcut : AccessibilityService() {
         enabledKey = VolumeKey.OFF
         heldDevice = null
         connected = false
-        if (ShortcutService.running) ShortcutService.stop(this)
+        if (ShortcutService.running) ShortcutService.disconnect(this)
         discard()
         ShortcutState.changed()
     }
@@ -251,7 +285,7 @@ class VolumeShortcut : AccessibilityService() {
 
     override fun onDestroy() {
         disconnect()
-        unregisterReceiver(screenOff)
+        unregisterReceiver(systemChanges)
         super.onDestroy()
     }
 }

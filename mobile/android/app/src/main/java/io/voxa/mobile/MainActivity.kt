@@ -25,6 +25,7 @@ import android.widget.EditText
 import android.widget.Chronometer
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -43,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var volumeState: TextView
     private lateinit var volumeHint: TextView
     private lateinit var volumeAction: TextView
+    private lateinit var resumeSwitch: Switch
     private lateinit var setup: LinearLayout
     private lateinit var options: TextView
     private lateinit var erase: TextView
@@ -154,6 +156,19 @@ class MainActivity : Activity() {
         }, block(12))
         volumeHint = label("", 14, homeMuted)
         addView(volumeHint, block(10))
+        resumeSwitch = Switch(this@MainActivity).apply {
+            text = "Resume after restart"
+            textSize = 15f
+            setTextColor(homeInk)
+            minHeight = dp(48)
+            switchPadding = dp(12)
+            isChecked = Prefs.resumeAfterRestart(this@MainActivity)
+            setOnCheckedChangeListener { _, enabled ->
+                Prefs.setResumeAfterRestart(this@MainActivity, enabled)
+                refreshVolume()
+            }
+        }
+        addView(resumeSwitch, block(4))
         volumeAction = action("") {}.apply {
             background = touch(homePine, 14)
             setTextColor(Color.WHITE)
@@ -167,12 +182,14 @@ class MainActivity : Activity() {
         val mic = allowed()
         val notifications = ShortcutService.notificationsAllowed(this)
         val connected = VolumeShortcut.connected
+        resumeSwitch.visibility = if (selected == VolumeKey.OFF) View.GONE else View.VISIBLE
         for ((key, choice) in volumeChoices) {
             choice.isSelected = key == selected
             choice.background = touch(if (choice.isSelected) homePine else Color.TRANSPARENT, 13)
             choice.setTextColor(if (choice.isSelected) Color.WHITE else homePine)
         }
         volumeState.text = when {
+            ShortcutService.needsResume -> "Paused"
             active -> "Active"
             selected == VolumeKey.OFF -> "Off"
             mic && notifications && connected -> "Ready"
@@ -186,8 +203,11 @@ class MainActivity : Activity() {
             volumeAction.setOnClickListener { click() }
         }
         when {
-            active -> next("You can close Voxa. Tap a text field, hold ${selected.title} until you see " +
-                "Listening, speak and release. A quick press adjusts volume.", "Stop") {
+            ShortcutService.needsResume -> next("Tap Resume in the Voxa notification to enable dictation, " +
+                "then hold ${selected.title} again.", "Stop") { ShortcutService.stop(this) }
+            active -> next("Hold ${selected.title} in a text field, speak after Listening and release. " +
+                if (resumeSwitch.isChecked) "Voxa resumes after your first unlock. Stop cancels automatic resume."
+                else "You can close Voxa. Start again after restarting your phone.", "Stop") {
                 ShortcutService.stop(this)
             }
             selected == VolumeKey.OFF -> {
@@ -228,7 +248,8 @@ class MainActivity : Activity() {
                 "text field. Voxa acts only on the selected volume button to insert speech at your " +
                 "cursor. It does not retrieve screen content or keep a text or keystroke history.\n\n" +
                 "After you start the shortcut, holding the button activates the microphone. Speech " +
-                "recognition runs on this phone. Stop the shortcut from its ongoing notification.\n\n" +
+                "recognition runs on this phone. With Resume after restart on, the shortcut returns " +
+                "after you unlock your phone. Stop it from its ongoing notification.\n\n" +
                 "Enable Voxa volume shortcut in Accessibility, then return here and tap Start shortcut.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Open Accessibility") { _, _ ->
@@ -381,6 +402,7 @@ class MainActivity : Activity() {
         options.isEnabled = idle
         erase.isEnabled = idle
         volumeChoices.values.forEach { it.isEnabled = idle }
+        resumeSwitch.isEnabled = idle
         volumeAction.isEnabled = idle || ShortcutService.running
         setup.visibility = if (idle) View.VISIBLE else View.GONE
         state.text = when (message) {

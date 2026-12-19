@@ -3,7 +3,7 @@
     <string name="app_name">Voxa</string>
     <string name="keyboard_name">Voxa Keyboard</string>
     <string name="volume_name">Voxa volume shortcut</string>
-    <string name="volume_description">Hold your chosen volume button to dictate into the focused text field with your usual keyboard. While the shortcut runs, Android sends Voxa key events and editor information. Voxa only handles the selected volume button, keeps no keystroke history and never requests screen contents. Speech is processed on this phone. Start the shortcut in Voxa and stop it from its notification.</string>
+    <string name="volume_description">Hold your chosen volume button to dictate into the focused text field with your usual keyboard. While the shortcut runs, Android sends Voxa key events and editor information. Voxa only handles the selected volume button, keeps no keystroke history and never requests screen contents. Speech is processed on this phone. If enabled, the shortcut resumes after you restart and unlock your phone. Stop it from its notification.</string>
     <color name="pine">#103D37</color>
     <style name="Voxa" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>

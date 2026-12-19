@@ -1,22 +1,31 @@
 # Voxa for Android
 
-The 0.4.0 test APK runs on **ARM64 phones running Android 13 or later**. It includes the multilingual Whisper Base Q5_1 model and a native Kotlin input method. It requires no account, speech service or model download on the phone. Each recording can last up to 60 seconds. There is no quota on the number of recordings.
+The 0.4.1 test APK runs on **ARM64 phones running Android 13 or later**. It includes the multilingual Whisper Base Q5_1 model and a native Kotlin input method. It requires no account, speech service or model download on the phone. Each recording can last up to 60 seconds. There is no quota on the number of recordings.
 
 ## Try the APK
 
-1. Download the APK and checksum together from your private build page. In Chrome, use **Having trouble downloading? → Prepare APK → Save verified APK** if the direct link fails. Keep the tab open while it checks the file. To verify a direct download on a Mac, run `shasum -a 256 -c Voxa-0.4.0-android.apk.sha256` in the folder with both files.
-2. Open the APK from Downloads. If you already have a signed 0.3.x test build from this page, choose **Update** to keep your preferences. Only allow installation from a source you trust. Turn that permission back off after installation. Keep Play Protect enabled. If the device is managed or blocks sideloading, use the Android Studio development route if your device policy allows it.
+1. Download the APK and checksum together from your private build page. In Chrome, use **Having trouble downloading? → Prepare APK → Save verified APK** if the direct link fails. Keep the tab open while it checks the file. To verify a direct download on a Mac, run `shasum -a 256 -c Voxa-0.4.1-android.apk.sha256` in the folder with both files.
+2. Open the APK from Downloads. If you already have a previous signed test build from this page, choose **Update** to keep your preferences. Only allow installation from a source you trust. Turn that permission back off after installation. Keep Play Protect enabled. If the device is managed or blocks sideloading, use the Android Studio development route if your device policy allows it.
 3. Open **Voxa → Volume shortcut**. Select **Volume up** or **Volume down**. Grant microphone access and allow notifications. You can keep Gboard, Samsung Keyboard or another keyboard selected.
 4. Tap **Set up Accessibility** and read the disclosure. If you agree, tap **Open Accessibility**. In Android settings find **Voxa volume shortcut** (often under **Installed apps** or **Downloaded apps**) and enable the service. Android's separate two-button Accessibility shortcut is unnecessary.
-5. Return to Voxa and tap **Start shortcut**. Check that **Active** and the ongoing notification appear. You can now leave the dashboard or dismiss its task.
+5. Return to Voxa, leave **Resume after restart** on and tap **Start shortcut** once. Do this once after upgrading from 0.4.0 too, since the old version saved the button without recording whether you had started it. Check that **Active** and the ongoing notification appear. You can now leave the dashboard or dismiss its task.
 6. In a blank note, tap where the text belongs. Hold the selected button for about half a second, wait for **Listening**, say “Meet me at the station at five” and release. Keep the cursor still until transcription finishes. The first run verifies and copies the model, using about 60 MB of extra storage. Check the result before sending.
+
+## Resume after restart
+
+After restarting, unlock the phone once. When Android reconnects the enabled Voxa Accessibility service, the **Voxa shortcut** notification should appear. Leave Voxa closed and hold your chosen button in a text field. Wait until **Listening** appears before speaking. The microphone stays off during startup.
+
+If the phone blocks the first microphone start, tap **Resume** in the notification, then hold the volume button again. That action needs no dashboard and starts no recording by itself. If there is no notification after unlock, check the Accessibility service, microphone and notification permissions and the phone’s background restrictions. On devices where Android does not reconnect the service or report a new boot, open Voxa and tap **Start shortcut**.
+
+- **Resume after restart** is on by default. It only restores a shortcut that was started successfully. Switching it off leaves the current session running.
+- **Stop**, **Stop shortcut**, dismissing the notification or changing the selected button cancels the saved request. Start the shortcut again to re-enable it.
+- Closing the dashboard is fine. A force-stop, app update or same-boot process shutdown may require starting again. You can revoke the Accessibility grant in Android settings.
 
 ## Physical volume buttons
 
 - **Quick press** adjusts volume by one step in a supported editor. The other volume button keeps its usual behavior. Outside supported text fields the buttons pass through to Android. Calls, the lock screen, detected passwords, numeric fields and fields with unknown cursor positions are excluded.
 - **Hold** starts recording after 450 ms. A noninteractive status indicator shows when to speak. Release within 60 seconds. One insertion is requested at the original cursor or selection. Selected text may be replaced. Voxa never presses Send. A changed editor, moved cursor, screen lock or interruption discards the request.
-- **Stop** in Voxa or **Stop shortcut** in the notification ends the background session and cancels pending dictation. Switching buttons also stops the session. The selected button is saved. After a reboot, force-stop, update or system shutdown of the service, reopen Voxa and tap **Start shortcut**. You can revoke the Accessibility grant separately in Android settings.
-- **Privacy**. The shortcut starts off. While active it requests Android's key filtering and accessibility input method APIs. Android supplies key events and editor information. Voxa checks for the selected volume key and uses editor identity, input type and selection offsets. It does not request the screen hierarchy, look up the field's text, log typing, simulate paste or save audio. No always-on recording is needed. The microphone foreground service keeps the shortcut available with a visible notification.
+- **Privacy**. The shortcut starts off. While active it requests Android's key filtering and accessibility input method APIs. Android supplies key events and editor information. Voxa checks for the selected volume key and uses editor identity, input type and selection offsets. It does not request the screen hierarchy, look up the field's text, log typing, simulate paste or save audio. No always-on recording is needed. After a reboot the Accessibility service restores only the button listener and notification. The first deliberate hold in an unlocked editor requests a microphone foreground session before recording.
 - **Compatibility**. Some phones reserve volume shortcuts or restrict Accessibility for sideloaded apps. Some editors, games and custom web fields do not expose a usable connection or may ignore the insertion. Android does not confirm delivery. If the indicator never appears, first test in a plain note, check the selected button, notification, microphone privacy switch and Accessibility setting. If a device policy blocks the service, use the app or the optional keyboard.
 
 ## Optional on-screen mic and keyboard
@@ -59,10 +68,11 @@ The Gradle wrapper pins the distribution checksum. The preparation script verifi
 
 The personal test build was assembled with the Android SDK command-line tools, Kotlin 2.1.21, D8 8.8.34, CMake and the NDK. It is signed with a private test key kept outside this repo. The full Gradle task graph still needs a run in an Android development environment.
 
-The host checks exercised the speech engine on 16 kHz PCM and ran the formatting, on-screen gesture and volume-button unit tests. APK checks included version, architecture, input method registration, signature, model checksum, permissions and 16 KB native alignment. Hardware microphone capture, thermal performance and real editor insertion still need phone testing.
+The host checks exercised the speech engine on 16 kHz PCM and ran the formatting, on-screen gesture, restart and volume-button unit tests. APK checks included version, architecture, input method registration, signature, model checksum, permissions and 16 KB native alignment. Reboot behavior on a physical device, hardware microphone capture, thermal performance and real editor insertion still need phone testing.
 
 Before a wider release, check these cases on at least a Pixel and a Samsung phone.
 
+- Start with **Resume after restart** on, reboot, unlock, and check for the notification without opening Voxa. Try a short tap and then a hold. Check that an early release never starts recording later. Repeat after **Stop** and with the switch off to confirm the shortcut stays off.
 - Keep the normal keyboard selected. Check both physical buttons and a short press, then leave and dismiss the dashboard and dictate in a blank note. Check the status indicator, microphone privacy indicator, notification Stop action, and that a disabled shortcut leaves volume keys alone.
 - Use airplane mode before the first recording. Test both the app and keyboard, and time the first and second transcriptions.
 - Select each shortcut from the app and keyboard. Reopen Voxa to verify the saved choice. Check short releases, a second tap, sliding away, a second finger, switching fields during a tap, cancellation while working and microphone denial. Hold until the 60-second limit and check that releasing during transcription keeps the result.
