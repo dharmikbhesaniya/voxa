@@ -1,3 +1,5 @@
+import { macKeys, volumeKeys } from './shortcut.mjs';
+
 // All user-provided values go through textContent or native control properties.
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -167,19 +169,64 @@ export function renderSettings(container, api) {
   );
 
   const shortcuts = section('shortcuts', 'Shortcuts and insertion', 'keyboard');
+  let refreshLogin;
+  if (mac || windows) {
+    // The OS owns this option. Opening settings never re-registers a disabled item.
+    const launch = element('input');
+    launch.type = 'checkbox';
+    launch.id = 'setting-login';
+    const { hint } = row(shortcuts, 'Start at login', '', launch);
+    const refresh = (item) => {
+      system.login = item;
+      launch.checked = item.enabled || !!item.pending;
+      launch.disabled = !item.available;
+      hint.textContent =
+        item.message ||
+        'Start quietly in the ' +
+          (mac ? 'menu bar' : 'system tray') +
+          ' when you sign in. The microphone stays off until you dictate.';
+    };
+    let changing = false;
+    async function login(value) {
+      if (changing) return;
+      changing = true;
+      launch.disabled = true;
+      try {
+        refresh(await api.login(value));
+      } catch (err) {
+        refresh(system.login);
+        toast(err.message);
+      } finally {
+        changing = false;
+      }
+    }
+    refresh(system.login);
+    launch.onchange = () => login(launch.checked);
+    refreshLogin = () => login();
+    refreshLogin();
+  }
   if (mac) {
+    const hold = preference(shortcuts, 'macKey', 'Hold key', '', macKeys, async (value, prior) => {
+      settings.macKey = value;
+      if (!(await api.save())) settings.macKey = prior;
+      api.refreshMac();
+      describeHold();
+    });
+    function describeHold() {
+      hold.hint.textContent = Object.hasOwn(volumeKeys, settings.macKey)
+        ? 'Hold for half a second in a text field. macOS can still change volume. If the key is unavailable, choose Fn or Right Option.'
+        : settings.macKey === 'RightOption'
+          ? 'Hold Right Option alone for half a second. Release after speaking.'
+          : 'Set the Globe key to Do Nothing in System Settings → Keyboard. Hold Fn alone to speak.';
+    }
+    describeHold();
     preference(
       shortcuts,
       'macFn',
-      'Hold Fn to dictate',
+      'Dictate in other apps',
       api.macHints[system.macStatus],
       null,
       api.configureMac,
-    );
-    row(
-      shortcuts,
-      'Mac keyboard',
-      'Set the Globe key to Do Nothing in System Settings → Keyboard. Enable Microphone and Accessibility in Privacy & Security.',
     );
   }
   async function rebind(field, value) {
@@ -193,15 +240,32 @@ export function renderSettings(container, api) {
     updateKeys();
   }
   const keys = Object.fromEntries(['F6', 'F7', 'F8', 'F9', 'F10', 'F11'].map((key) => [key, key]));
-  const key = preference(shortcuts, 'key', 'Talk key', '', keys, (value) => rebind('key', value));
+  if (windows) Object.assign(keys, volumeKeys);
+  if (mac || windows) keys.Off = 'Off';
+  const key = preference(shortcuts, 'key', mac ? 'Hands-free key' : 'Talk key', '', keys, (value) =>
+    rebind('key', value),
+  );
   let selection;
   if (windows) {
-    preference(
+    const insert = preference(
       shortcuts,
       'paste',
-      'Paste into the active app',
-      'Only insert if the original field still has focus. Leave off to review in Voxa first.',
+      'Insert into active app',
+      'Type a single line directly at the original cursor. Leave off to review in Voxa first.',
+      null,
+      async (value, prior) => {
+        settings.paste = value;
+        if (!(await api.save())) settings.paste = prior;
+        fallback.input.disabled = !settings.paste;
+      },
     );
+    const fallback = preference(
+      shortcuts,
+      'clipboardFallback',
+      'Allow clipboard fallback',
+      'Use paste for multiline text, long passages and selection edits. Clipboard managers may retain a copy.',
+    );
+    fallback.input.disabled = !insert.input.checked;
     selection = preference(
       shortcuts,
       'selection',
@@ -212,20 +276,27 @@ export function renderSettings(container, api) {
     );
   }
   function updateKeys() {
-    key.hint.textContent = !system.connected
-      ? 'Global shortcut unavailable. Try a different key or use the record button.'
-      : windows
-        ? 'Hold to dictate. Double-tap for hands-free recording and tap again to stop.'
-        : mac
-          ? 'Press once to start and again to stop in Voxa. For direct insertion, hold Fn alone.'
-          : 'Press once to record and again to stop. Use Copy to transfer your text.';
+    const volume = Object.hasOwn(volumeKeys, settings.key);
+    key.hint.textContent =
+      settings.key === 'Off'
+        ? 'The global talk key is off. You can still use the microphone button.'
+        : !system.connected
+          ? 'Global shortcut unavailable. Choose another key or use the microphone button.'
+          : windows
+            ? volume
+              ? 'Hold in a text field for half a second to speak. Release to finish. A quick tap adjusts volume.'
+              : 'Hold to dictate. Double-tap for hands-free recording and tap again to stop.'
+            : mac
+              ? 'Press once to start and again to stop in Voxa. Use your hold key for direct insertion.'
+              : 'Press once to record and again to stop. Use Copy to transfer your text.';
     if (selection) {
-      const chord = 'Ctrl + Shift + ' + settings.key;
-      selection.hint.textContent =
-        settings.selection && !system.commandKey
+      selection.input.disabled = volume || settings.key === 'Off';
+      selection.hint.textContent = selection.input.disabled
+        ? 'Choose a function key to enable selection commands.'
+        : settings.selection && !system.commandKey
           ? 'Command shortcut unavailable. Choose another talk key.'
-          : 'Select text and press ' +
-            chord +
+          : 'Select text and press Ctrl + Shift + ' +
+            settings.key +
             ' to read the selection and record an instruction. Press ' +
             settings.key +
             ' to stop.';
@@ -252,7 +323,7 @@ export function renderSettings(container, api) {
       profiles,
       'Automatic style overrides',
       mac
-        ? 'Use an app name such as Mail or Notes. Choose Automatic in Dictation to apply these styles when using Fn.'
+        ? 'Use an app name such as Mail or Notes. Choose Automatic in Dictation to apply these styles when using your hold key.'
         : 'Use an executable name such as Code.exe or Outlook.exe. Choose Automatic in Dictation to apply these styles.',
     );
     const fields = element('form', '', 'flex');
@@ -459,7 +530,10 @@ export function renderSettings(container, api) {
   row(
     privacy,
     'Erase local data',
-    'Remove notes, history, preferences and vocabulary. Downloaded models stay on this computer.',
+    mac || windows
+      ? 'Remove notes, history, preferences and vocabulary, and turn off Start at login. Downloaded models stay on this computer.'
+      : 'Remove notes, history, preferences and vocabulary. Downloaded models stay on this computer.',
     button('Reset Voxa', api.reset, 'danger'),
   );
+  return refreshLogin;
 }

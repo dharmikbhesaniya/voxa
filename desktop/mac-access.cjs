@@ -1,7 +1,11 @@
-// Main process only. These public 64-bit macOS APIs expose modifier state and
-// the focused accessibility element. No keyboard event tap or pasteboard.
+// Main process only. Query only the selected key and modifier flags.
+// No keyboard event tap, key history or pasteboard.
 const FN = 1 << 23; // kCGEventFlagMaskSecondaryFn
+const OPTION = 1 << 19; // kCGEventFlagMaskAlternate
 const OTHER_MODIFIERS = 0x1e0000; // Shift, Control, Option, Command
+// HIToolbox/Events.h virtual key codes. Some keyboards handle volume in
+// firmware or expose only media events. Leave those keys to macOS.
+const KEY_CODES = { RightOption: 0x3d, VolumeUp: 0x48, VolumeDown: 0x49 };
 const NO_ATTRIBUTE = new Set([-25205, -25212]); // unsupported or no value
 const BLOCKED =
   /^(?:Terminal|iTerm2?|Warp|Alacritty|Ghostty|kitty|WezTerm|Tabby|Hyper|Rio|loginwindow|SecurityAgent)$/i;
@@ -31,6 +35,7 @@ function createMacAccess(koffi = require('koffi')) {
   const equal = cf.func('uint8_t CFEqual(void *, void *)');
   const type = cf.func('unsigned long CFGetTypeID(void *)');
   const flags = cg.func('uint64_t CGEventSourceFlagsState(int)');
+  const keyDown = cg.func('bool CGEventSourceKeyState(int, uint16_t)');
   const key = cg.func('void *CGEventCreateKeyboardEvent(void *, uint16_t, bool)');
   const canPost = cg.func('bool CGPreflightPostEventAccess(void)');
   const clearFlags = cg.func('void CGEventSetFlags(void *, uint64_t)');
@@ -47,16 +52,19 @@ function createMacAccess(koffi = require('koffi')) {
     throw new Error('Accessibility is unavailable.');
   }
 
-  let chord = false;
-  function fnHeld() {
-    if (!system) return false;
+  function keyState(name) {
+    if (!system) return 'up';
     const state = Number(flags(0)); // kCGEventSourceStateCombinedSessionState
-    if (!(state & FN)) {
-      chord = false;
-      return false;
+    if (name === 'Fn') {
+      if (!(state & FN)) return 'up';
+      return state & OTHER_MODIFIERS ? 'blocked' : 'down';
     }
-    if (state & OTHER_MODIFIERS) chord = true;
-    return !chord;
+    // kCGEventSourceStateHIDSystemState queries physical key state and does
+    // not intercept, replay or change how macOS handles the volume buttons.
+    if (!Object.hasOwn(KEY_CODES, name) || !keyDown(1, KEY_CODES[name])) return 'up';
+    // When the top row defaults to F-keys, a volume press may include Fn.
+    const allowed = name === 'RightOption' ? OPTION : FN;
+    return state & ((OTHER_MODIFIERS | FN) & ~allowed) ? 'blocked' : 'down';
   }
 
   // Cache only API identifiers. A transcript is a separate short-lived string.
@@ -202,7 +210,7 @@ function createMacAccess(koffi = require('koffi')) {
     system = null;
   }
 
-  return { fnHeld, capture, insert, release, close };
+  return { keyState, capture, insert, release, close };
 }
 
 module.exports = { createMacAccess };

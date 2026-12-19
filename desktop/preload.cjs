@@ -17,6 +17,7 @@ if (location.pathname === '/badge.html') {
     'save',
     'reset',
     'bind',
+    'login',
     'load',
     'transcribe',
     'models',

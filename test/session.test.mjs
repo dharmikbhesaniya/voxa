@@ -16,7 +16,9 @@ test('new sessions opt out of retention, third-party processing and external inp
   const { settings } = first;
   assert.equal(settings.history, 'off');
   assert.equal(settings.writer, '');
-  for (const key of ['stats', 'paste', 'selection', 'autoRewrite']) assert.equal(settings[key], false);
+  assert.equal(settings.macKey, 'Fn');
+  for (const key of ['stats', 'paste', 'clipboardFallback', 'macFn', 'selection', 'autoRewrite'])
+    assert.equal(settings[key], false);
   first.notes.push({ text: 'private' });
   settings.history = 'keep';
   const second = initialData();

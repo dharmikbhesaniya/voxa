@@ -1,5 +1,5 @@
-// Clipboard access is scoped to an explicit insertion. Preserve opaque memory
-// formats byte-for-byte, never deserialize another application's clipboard.
+// Type ordinary text directly. Clipboard fallback is opt-in. Preserve opaque
+// memory formats byte-for-byte, never deserialize another app's clipboard.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -30,10 +30,30 @@ internal static class Paste {
     struct KeyInput {
         [FieldOffset(0)] public uint type;
         [FieldOffset(8)] public ushort key;
+        [FieldOffset(10)] public ushort scan;
         [FieldOffset(12)] public uint flags;
     }
     static KeyInput Key(ushort key, bool up) {
         return new KeyInput { type = 1, key = key, flags = up ? 2u : 0u };
+    }
+
+    static bool Modified() {
+        foreach (int key in new int[]{ 0x10, 0x11, 0x12, 0x5b, 0x5c })
+            if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        return false;
+    }
+
+    // Submit the UTF-16 units (including both halves of any surrogate pair)
+    // together. Never retry a partial or unconfirmed insertion via paste.
+    static bool TypeText(string text, Func<bool> focused) {
+        const uint UnicodeKey = 0x0004, KeyUp = 0x0002;
+        var keys = new KeyInput[text.Length * 2];
+        for (int i = 0; i < text.Length; i++) {
+            keys[2*i] = new KeyInput { type = 1, scan = text[i], flags = UnicodeKey };
+            keys[2*i+1] = new KeyInput { type = 1, scan = text[i], flags = UnicodeKey | KeyUp };
+        }
+        if (!focused() || Modified()) return false;
+        return SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(KeyInput))) == keys.Length;
     }
 
     static bool Open(IntPtr owner, int attempts) {
@@ -86,7 +106,14 @@ internal static class Paste {
         } finally { if (handle != IntPtr.Zero) GlobalFree(handle); }
     }
 
-    public static bool Insert(IntPtr owner, string text, Func<bool> focused) {
+    public static bool Insert(IntPtr owner, string text, bool editing, bool allowClipboard, Func<bool> focused) {
+        bool direct = !editing && text.Length <= 1024;
+        foreach (char ch in text) {
+            if (ch == '\n' || ch == '\r' || ch == '\t' || ch == '\u2028' || ch == '\u2029') direct = false;
+            else if (Char.IsControl(ch)) return false;
+        }
+        if (direct) return TypeText(text, focused);
+        if (!allowClipboard || Modified()) return false;
         var backup = new List<KeyValuePair<uint, byte[]>>();
         uint version = 0;
         bool replaced = false;
@@ -109,9 +136,7 @@ internal static class Paste {
 
             // Do not bring another app forward, release the user's modifiers,
             // or append Enter. Submit only the standard paste chord.
-            if (version == 0 || !focused()) return false;
-            foreach (int key in new int[]{ 0x10, 0x11, 0x12, 0x5b, 0x5c })
-                if ((GetAsyncKeyState(key) & 0x8000) != 0) return false;
+            if (version == 0 || !focused() || Modified()) return false;
             if (GetClipboardOwner() != owner || GetClipboardSequenceNumber() != version) return false;
             var keys = new [] { Key(17, false), Key(86, false), Key(86, true), Key(17, true) };
             if (SendInput(4, keys, Marshal.SizeOf(typeof(KeyInput))) != 4) return false;

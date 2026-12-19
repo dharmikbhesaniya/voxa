@@ -18,6 +18,8 @@ function fixture() {
     writes: [],
     keys: [],
     reads: [],
+    flags: 0,
+    keyQueries: [],
   };
   let refs = 0;
   const own = (value) => {
@@ -76,6 +78,11 @@ function fixture() {
       assert.equal(mode, 0);
       return state.flags;
     },
+    CGEventSourceKeyState: (mode, code) => {
+      assert.equal(mode, 1);
+      state.keyQueries.push(code);
+      return state.physicalKey === code;
+    },
     CGPreflightPostEventAccess: () => state.post,
     CGEventCreateKeyboardEvent: (_source, code, down) => own({ code, down }),
     CGEventSetFlags(ev, flags) {
@@ -107,19 +114,44 @@ function fixture() {
   return { state, bridge, clean };
 }
 
-test('Fn alone is detected and a modifier chord must be released before dictation', () => {
+test('Fn uses only the modifier flags and distinguishes chords from releases', () => {
   const { state, bridge, clean } = fixture();
   const fn = 1 << 23;
   for (const modifier of [1 << 17, 1 << 18, 1 << 19, 1 << 20]) {
     state.flags = fn | modifier;
-    assert.equal(bridge.fnHeld(), false);
+    assert.equal(bridge.keyState('Fn'), 'blocked');
     state.flags = fn;
-    assert.equal(bridge.fnHeld(), false);
+    assert.equal(bridge.keyState('Fn'), 'down');
     state.flags = 0;
-    assert.equal(bridge.fnHeld(), false);
-    state.flags = fn;
-    assert.equal(bridge.fnHeld(), true);
+    assert.equal(bridge.keyState('Fn'), 'up');
   }
+  assert.deepEqual(state.keyQueries, []);
+  clean();
+});
+
+test('only query the chosen physical key, while honoring other modifiers', () => {
+  const { state, bridge, clean } = fixture();
+  for (const [name, code] of [
+    ['RightOption', 0x3d],
+    ['VolumeUp', 0x48],
+    ['VolumeDown', 0x49],
+  ]) {
+    state.flags = name === 'RightOption' ? 1 << 19 : 0;
+    state.physicalKey = 0x3a; // left Option
+    assert.equal(bridge.keyState(name), 'up');
+    state.physicalKey = code;
+    assert.equal(bridge.keyState(name), 'down');
+    state.flags |= 1 << 23;
+    assert.equal(bridge.keyState(name), name === 'RightOption' ? 'blocked' : 'down');
+    state.flags |= 1 << 20;
+    assert.equal(bridge.keyState(name), 'blocked');
+    assert.deepEqual(state.keyQueries.splice(0), [code, code, code, code]);
+  }
+  for (const name of ['A', '0x3d', 'constructor', '__proto__']) {
+    assert.equal(bridge.keyState(name), 'up');
+  }
+  assert.deepEqual(state.keyQueries, []);
+  assert.deepEqual(state.keys, []);
   clean();
 });
 
@@ -225,7 +257,9 @@ test(
   { skip: process.platform !== 'darwin' },
   () => {
     const bridge = createMacAccess();
-    assert.equal(typeof bridge.fnHeld(), 'boolean');
+    for (const name of ['Fn', 'RightOption', 'VolumeUp', 'VolumeDown']) {
+      assert.ok(['up', 'down', 'blocked'].includes(bridge.keyState(name)));
+    }
     bridge.close();
   },
 );

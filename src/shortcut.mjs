@@ -1,6 +1,10 @@
 const TAP_MS = 260;
 const SECOND_TAP_MS = 390;
 
+export const volumeKeys = { VolumeUp: 'Volume up', VolumeDown: 'Volume down' };
+export const macKeys = { Fn: 'Fn', RightOption: 'Right Option', ...volumeKeys };
+export const keyLabel = (key) => macKeys[key] || key;
+
 const systemClock = {
   now: () => performance.now(),
   setTimeout: (fn, delay) => setTimeout(fn, delay),

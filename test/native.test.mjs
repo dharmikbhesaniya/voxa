@@ -47,6 +47,9 @@ test('unavailable platform, malformed key and invalid token never invoke a helpe
     ['win32', 'F1'],
     ['win32', 'F12'],
     ['win32', 'Alt+A'],
+    ['win32', 'VolumeMute'],
+    ['win32', 'VolumeUp\n'],
+    ['win32', 'VolumeDown+Alt'],
   ]) {
     const { children, events, bridge } = fixture(platform);
     assert.equal(await bridge.start(key), false);
@@ -69,6 +72,8 @@ test('the helper receives only the configured shortcut, never dictation as proce
   child.stdout.write('rea');
   child.say('dy');
   assert.equal(await started, true);
+  child.say('hold-down');
+  child.say('hold-up');
   child.say('down');
   child.say('up');
   child.say('cancel');
@@ -83,6 +88,59 @@ test('the helper receives only the configured shortcut, never dictation as proce
   child.kill();
 });
 
+test('either volume button only emits hold events, including after rebind', async () => {
+  const { children, events, bridge } = fixture();
+  for (const key of ['VolumeUp', 'VolumeDown']) {
+    const ready = bridge.start(key);
+    const child = children.at(-1);
+    assert.deepEqual(child.args, [key]);
+    child.say('hold-down'); // not ready
+    child.say('ready');
+    assert.equal(await ready, true);
+    child.say('down');
+    child.say('up');
+    child.say('hold-down');
+    bridge.setRecording(true);
+    child.say('cancel');
+    bridge.setRecording(false);
+    child.say('hold-up');
+    assert.deepEqual(events.splice(0), ['hold-down', 'cancel', 'hold-up']);
+  }
+  bridge.stop();
+  for (const child of children) {
+    child.say('hold-down');
+    child.kill();
+  }
+  assert.deepEqual(events, []);
+});
+
+test('clipboard-free insertion requests one Unicode dispatch and never falls back', async () => {
+  const { bridge, children } = fixture();
+  const ready = bridge.start('VolumeDown');
+  const [child] = children;
+  child.say('ready');
+  await ready;
+  const payload = 'नमस्ते 👏🏻';
+  const insert = bridge.paste(id, payload, false);
+  const [, action, deadline, token, text] = child.received[0].split('\t');
+  assert.equal(action, 'type');
+  assert.equal(token, id);
+  assert.equal(text, b64(payload));
+  assert.ok(Number(deadline) > Date.now());
+  child.respond(child.received[0], '');
+  assert.equal(await insert, false);
+  for (const unsafe of ['a\r', 'a\n', 'a\t', '\x1b', '\x7f', '\u2028', '\u2029', 'a'.repeat(1025)]) {
+    assert.equal(await bridge.paste(id, unsafe, false), false);
+  }
+  assert.equal(child.received.length, 1);
+  const valid = bridge.paste(id, 'a'.repeat(1024), false);
+  assert.equal(child.received[1].split('\t')[1], 'type');
+  child.respond(child.received[1], 'ok');
+  assert.equal(await valid, true);
+  bridge.stop();
+  child.kill();
+});
+
 test('explicit selections and UTF-8 paste remain single, correlated pipe messages', async () => {
   const { bridge, children } = fixture();
   const ready = bridge.start('F9');
@@ -94,7 +152,8 @@ test('explicit selections and UTF-8 paste remain single, correlated pipe message
   assert.deepEqual(await destination, { id, app: 'Code' });
   const selection = bridge.selection(id);
   const payload = 'नमस्ते 👏🏻\r\n\t$HOME';
-  const paste = bridge.paste(id, payload);
+  assert.equal(await bridge.paste(id, payload), false);
+  const paste = bridge.paste(id, payload, true);
   const sent = child.received[2].split('\t');
   assert.equal(sent.length, 5);
   assert.equal(sent[1], 'paste');

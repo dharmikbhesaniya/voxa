@@ -23,6 +23,7 @@ const { createRewriter } = require('./rewrite.cjs');
 const { createNative } = require('./native.cjs');
 const { createMacDictation } = require('./mac-dictation.cjs');
 const { createSpeech } = require('./speech.cjs');
+const { createLogin } = require('./login.cjs');
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -39,6 +40,8 @@ protocol.registerSchemesAsPrivileged([
 const home = 'app://voxa/index.html';
 const windows = process.platform === 'win32';
 const mac = process.platform === 'darwin';
+const login = createLogin(app);
+const pauses = new Set();
 const mime = {
   html: 'text/html',
   css: 'text/css',
@@ -55,17 +58,21 @@ let win,
   writer,
   vault,
   quitting = false,
+  loaded = false,
+  reopen = false,
   busy = false,
-  capture = false;
+  indicatorState = '';
 let connected = false,
   commandKey = '',
   allowSelection = false,
   commandDeadline = 0,
-  pasteEnabled = false;
+  pasteEnabled = false,
+  clipboardFallback = false;
 const send = (topic, value) => {
   if (win && !win.isDestroyed()) win.webContents.send(topic, value);
 };
 function show() {
+  if (quitting || pauses.size) return;
   if (win?.isMinimized()) win.restore();
   win?.show();
   win?.focus();
@@ -109,7 +116,8 @@ function serve() {
 }
 function indicator(state) {
   if (!state) macDictation?.finish();
-  capture = state === 'listening' || state === 'locked';
+  indicatorState = state;
+  const capture = state === 'listening' || state === 'locked';
   busy = !!state;
   native.setRecording(busy);
   if (!windows) {
@@ -128,21 +136,29 @@ function indicator(state) {
   tray.setToolTip(capture ? 'Voxa is listening' : busy ? 'Voxa is working' : 'Voxa Local');
 }
 function gesture(type, message) {
+  if ((quitting || pauses.size) && type !== 'cancel') return;
   if (type === 'unavailable') {
     connected = false;
     send('error-message', message);
-    if (capture) send('shortcut', 'cancel');
+    if (busy) send('shortcut', 'cancel');
     return;
   }
   send('shortcut', type);
 }
 function bind(key, command) {
   commandDeadline = 0;
-  if (!/^F(?:[6-9]|1[01])$/.test(key)) throw new Error('Choose F6 through F11.');
+  const fn = typeof key === 'string' && /^F(?:[6-9]|1[01])$/.test(key);
+  const volume = windows && ['VolumeUp', 'VolumeDown'].includes(key);
+  if (!fn && !volume && key !== 'Off') throw new Error('Choose an available talk key.');
   globalShortcut.unregisterAll();
 
   commandKey = '';
-  allowSelection = windows && command === true;
+  allowSelection = windows && fn && command === true;
+  if (key === 'Off') {
+    native.stop();
+    connected = false;
+    return { connected, commandKey };
+  }
   const go = async () => {
     connected = windows
       ? await native.start(key)
@@ -179,15 +195,30 @@ function routes() {
       warning = e.message;
     }
     pasteEnabled = data.settings?.paste === true;
+    clipboardFallback = data.settings?.clipboardFallback === true;
     const key = data.settings?.key || 'F8';
     const status = await bind(key, data.settings?.selection);
-    const macStatus = macDictation?.enable(data.settings?.macFn === true);
-    return { platform: process.platform, secure: vault.secure, data, warning, ...status, macStatus };
+    const macStatus = macDictation?.enable(data.settings?.macFn === true, data.settings?.macKey);
+    return {
+      platform: process.platform,
+      secure: vault.secure,
+      data,
+      warning,
+      ...status,
+      macStatus,
+      login: login.read(),
+    };
   });
   handle('save', (data) => {
     vault.write(data);
     pasteEnabled = data.settings?.paste === true;
-    macDictation?.enable(data.settings?.macFn === true);
+    clipboardFallback = data.settings?.clipboardFallback === true;
+    macDictation?.enable(data.settings?.macFn === true, data.settings?.macKey);
+  });
+  handle('login', (enabled) => {
+    if (enabled === undefined) return login.read();
+    if (!win.isFocused()) throw new Error('Open Voxa to change your login settings.');
+    return login.set(enabled);
   });
   handle('reset', async () => {
     const r = await dialog.showMessageBox(win, {
@@ -199,6 +230,8 @@ function routes() {
       detail: 'This cannot be undone. Downloaded speech models will stay on this computer.',
     });
     if (r.response === 1) {
+      const current = login.read();
+      if (current.enabled || current.pending) login.set(false);
       macDictation?.enable(false);
       vault.clear();
       return true;
@@ -223,8 +256,18 @@ function routes() {
   handle('show', () => {
     show();
   });
-  handle('target', () => (windows && !win.isFocused() ? native.target() : { id: '', app: '' }));
-  handle('paste', (id, text) => windows && pasteEnabled && native.paste(id, text));
+  handle('target', () =>
+    windows && !pauses.size && !win.isFocused() ? native.target() : { id: '', app: '' },
+  );
+  handle(
+    'paste',
+    (id, text) =>
+      windows &&
+      !pauses.size &&
+      !win.isFocused() &&
+      pasteEnabled &&
+      native.paste(id, text, clipboardFallback),
+  );
   handle('setupMac', async () => {
     if (!mac || !win.isFocused()) return;
     if (await systemPreferences.askForMediaAccess('microphone'))
@@ -233,7 +276,7 @@ function routes() {
   handle('ignoreMac', () => macDictation?.finish());
   handle('insertMac', (id, text) => macDictation?.insert(id, text) ?? false);
   handle('selection', (id) => {
-    const granted = allowSelection && Date.now() < commandDeadline;
+    const granted = !pauses.size && allowSelection && Date.now() < commandDeadline;
     commandDeadline = 0;
     return granted ? native.selection(id) : '';
   });
@@ -262,6 +305,7 @@ function routes() {
 }
 
 async function boot() {
+  const background = login.automatic();
   const dir = app.getPath('userData');
   vault = createVault(dir, safeStorage);
   writer = createRewriter();
@@ -314,11 +358,12 @@ async function boot() {
         if (systemPreferences.getMediaAccessStatus('microphone') !== 'granted') return 'microphone';
         return systemPreferences.isTrustedAccessibilityClient(false) ? 'ready' : 'accessibility';
       },
-      blocked: () => busy || quitting,
+      blocked: () => busy || quitting || pauses.size > 0,
       shortcut: gesture,
       statusChanged: (status) => send('mac-status', status),
     });
-    const pauses = new Set();
+  }
+  if (mac || windows) {
     for (const [begin, end] of [
       ['suspend', 'resume'],
       ['lock-screen', 'unlock-screen'],
@@ -326,11 +371,13 @@ async function boot() {
     ]) {
       powerMonitor.on(begin, () => {
         pauses.add(begin);
-        macDictation.pause(true);
+        commandDeadline = 0;
+        macDictation?.pause(true);
+        if (busy) gesture('cancel');
       });
       powerMonitor.on(end, () => {
         pauses.delete(begin);
-        if (!pauses.size) macDictation.pause(false);
+        if (!pauses.size) macDictation?.pause(false);
       });
     }
   }
@@ -356,7 +403,7 @@ async function boot() {
   });
   win.on('focus', () => badge.hide());
   win.on('blur', () => {
-    if (busy) indicator(capture ? 'listening' : 'working');
+    if (busy) indicator(indicatorState);
   });
   win.webContents.on('render-process-gone', () => {
     native.stop();
@@ -365,12 +412,19 @@ async function boot() {
     app.quit();
   });
   await win.loadURL(home);
-  show();
+  loaded = true;
+  if (!background || reopen) show();
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', show);
-  app.on('activate', show);
+  app.on('second-instance', (_event, args) => {
+    if (windows && login.automatic(args)) return;
+    if (loaded) show();
+    else reopen = true;
+  });
+  app.on('activate', () => {
+    if (loaded) show();
+  });
   app.on('before-quit', () => {
     quitting = true;
     globalShortcut.unregisterAll();

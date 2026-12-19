@@ -1,5 +1,5 @@
 import { record, microphones, decodeFile } from './audio.mjs';
-import { createShortcut } from './shortcut.mjs';
+import { createShortcut, keyLabel, volumeKeys } from './shortcut.mjs';
 import { commands, transformText } from './intelligence.mjs';
 import {
   initialData,
@@ -25,6 +25,7 @@ const shortcut = createShortcut({ start: begin, stop: finish, cancel: abort });
 let system,
   data,
   cfg,
+  refreshLogin,
   page = 'home',
   context = '',
   ready = false,
@@ -40,30 +41,37 @@ const macHints = {
   microphone: 'Allow Microphone access in System Settings → Privacy & Security, then try again.',
   accessibility:
     'Enable Voxa under System Settings → Privacy & Security → Accessibility. Reopen Voxa if needed.',
-  ready: 'Hold Fn alone in a text field. Release to insert without using the clipboard.',
-  off: 'Turn on Fn to type directly into other apps. The clipboard stays unchanged.',
+  get ready() {
+    return (
+      'Hold ' + keyLabel(cfg.macKey) + ' in a text field. Release to insert without using the clipboard.'
+    );
+  },
+  off: 'Enable hold-to-talk to type directly into other apps without using the clipboard.',
 };
 function updateMacStatus(status) {
   const changed = system.macStatus !== status;
   system.macStatus = status;
   const setup = $('mac-setup');
   setup.hidden = !isMac() || status === 'ready' || page !== 'home';
-  setup.textContent = cfg.macFn ? 'Check Fn permissions' : 'Enable Fn dictation';
+  setup.textContent = cfg.macFn ? 'Check permissions' : 'Enable ' + keyLabel(cfg.macKey) + ' dictation';
   setup.title = macHints[status] || '';
   if ($('setting-macFn-hint')) $('setting-macFn-hint').textContent = macHints[status];
-  if (changed && status === 'ready') toast('Fn dictation enabled. Try it in Notes.');
+  if (changed && status === 'ready')
+    toast('Hold ' + keyLabel(cfg.macKey) + ' in Notes to try dictation.');
   idleUI();
 }
 async function configureMac(value) {
   if (value) {
     const proceed = await dialog(
-      'Hold Fn to dictate',
+      'Hold ' + keyLabel(cfg.macKey) + ' to dictate',
       [
         para(
-          'In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing”. Quit other apps that use Fn for dictation.',
+          cfg.macKey === 'Fn'
+            ? 'In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing”. Quit other apps that use Fn for dictation.'
+            : 'Hold your chosen key alone until Listening appears. Speak, then release to finish.',
         ),
         para(
-          'Allow Microphone to record while you hold Fn. Allow Accessibility to insert text in the original field without using your clipboard.',
+          'Allow Microphone to record speech. Allow Accessibility to insert text in the original field without using your clipboard.',
         ),
         para(
           'In Privacy & Security, enable Voxa Local for both permissions. When running from source, look for Electron.',
@@ -103,7 +111,7 @@ async function reset() {
 }
 async function bind() {
   Object.assign(system, await bridge.bind(cfg.key, cfg.selection));
-  if (!system.connected) toast('Shortcut unavailable. Try another key.');
+  if (!system.connected && cfg.key !== 'Off') toast('Shortcut unavailable. Try another key.');
   idleUI();
 }
 function open(text) {
@@ -128,8 +136,9 @@ function go(next) {
   $('view').replaceChildren();
   document.querySelector('main').scrollTop = 0;
   const api = { data, icon, save, open, go, toast, exportFile: bridge.export, confirm: ask };
+  refreshLogin = undefined;
   if (page === 'settings') {
-    renderSettings($('view'), {
+    refreshLogin = renderSettings($('view'), {
       ...api,
       system,
       styles,
@@ -140,6 +149,8 @@ function go(next) {
       bind,
       configureMac,
       macHints,
+      login: bridge.login,
+      refreshMac: () => updateMacStatus(system.macStatus),
       ollama: bridge.models,
     });
   } else if (page === 'home') {
@@ -207,10 +218,14 @@ function idleUI() {
     } else if (system.connected) {
       $('hint').textContent = isWindows() ? 'Hold ' : 'Press ';
       const key = document.createElement('kbd');
-      key.textContent = cfg.key;
+      key.textContent = keyLabel(cfg.key);
       $('hint').append(
         key,
-        isWindows() ? ' to talk or double-tap for hands-free' : ' to start and stop hands-free',
+        isWindows()
+          ? Object.hasOwn(volumeKeys, cfg.key)
+            ? ' in a text field, then release to finish'
+            : ' to talk or double-tap for hands-free'
+          : ' to start and stop hands-free',
       );
     }
   } else {
@@ -295,11 +310,15 @@ async function startCapture(source, target) {
   const job = task('mic', 'Starting microphone', 'Press Esc to cancel', source);
   if (source === 'fn') job.target = target;
   const signal = job.controller.signal;
-  bridge.indicate(source === 'fn' ? 'starting' : 'listening');
+  bridge.indicate('starting');
   try {
-    if (source === 'key' || source === 'command') {
+    if (source === 'key' || source === 'command' || source === 'volume') {
       job.target = await bridge.target();
       signal.throwIfAborted();
+      if (source === 'volume' && !job.target?.id) {
+        done(job);
+        return;
+      }
       if (source === 'command') {
         job.selected = job.target.id ? await bridge.selection(job.target.id) : '';
         if (!job.selected) throw new Error('Select text in a supported field first.');
@@ -320,7 +339,7 @@ async function startCapture(source, target) {
       return;
     }
     job.recorder = recorder;
-    if (source === 'fn') bridge.indicate('listening');
+    bridge.indicate('listening');
     const started = performance.now();
     setTalk('square', 'Stop recording');
     $('talk').classList.add('recording');
@@ -328,8 +347,8 @@ async function startCapture(source, target) {
     const clock = () => {
       const elapsed = Math.floor((performance.now() - started) / 1000);
       const action =
-        source === 'fn'
-          ? 'Release Fn to finish'
+        source === 'fn' || source === 'volume'
+          ? 'Release ' + keyLabel(source === 'fn' ? cfg.macKey : cfg.key) + ' to finish'
           : source === 'command' || shortcut.mode === 'locked'
             ? 'Tap ' + cfg.key + ' or click stop'
             : source === 'key'
@@ -353,7 +372,7 @@ async function finish() {
   const job = operation;
   if (job?.type !== 'mic') return;
   if (!job.recorder) {
-    if (job.source === 'fn') {
+    if (job.source === 'fn' || job.source === 'volume') {
       job.controller.abort();
       done(job);
       return;
@@ -423,7 +442,8 @@ async function processAudio(job, samples) {
   if (cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
   if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
   const fn = job.source === 'fn';
-  const outside = job.source === 'key' || command || job.source === 'toggle' || fn;
+  const outside =
+    job.source === 'key' || job.source === 'volume' || command || job.source === 'toggle' || fn;
   let pasted = false;
   if (fn && cfg.macFn && job.target?.id && !caution) {
     pasted = await bridge.insertMac(job.target.id, text);
@@ -443,6 +463,14 @@ async function processAudio(job, samples) {
     toast('Kept in Voxa. The destination was unavailable or changed.');
 }
 function onShortcut(type) {
+  if (type === 'hold-up') {
+    if (operation?.source === 'volume') finish();
+    return;
+  }
+  if (type === 'hold-down') {
+    if (isWindows() && Object.hasOwn(volumeKeys, cfg.key) && !operation) startCapture('volume');
+    return;
+  }
   if (type === 'fn-up') {
     if (operation?.source === 'fn') finish();
     return;
@@ -610,20 +638,24 @@ async function configureInput() {
   }
 }
 async function help() {
-  const key = system.connected ? cfg.key : 'the record button';
+  const key = system.connected ? keyLabel(cfg.key) : 'the record button';
   await dialog(
     'How to use Voxa',
     [
       para(
         isWindows() && system.connected
-          ? 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
+          ? Object.hasOwn(volumeKeys, cfg.key)
+            ? 'Hold ' +
+              key +
+              ' in a supported text field until Listening appears. Speak and release. A short press adjusts volume.'
+            : 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
           : 'Use ' + key + ' to start and stop recording.',
       ),
       para('Esc cancels recording. Each session lasts up to 20 minutes.'),
       ...(isMac()
         ? [
             para(
-              'Enable Fn dictation and set the Globe key to Do Nothing in Keyboard settings. Hold Fn alone, speak and release to type in a supported text field. Leave the cursor in place until the text appears.',
+              'Choose a hold key in Settings and enable Dictate in other apps. Hold the key alone, speak and release to type in a supported text field. Leave the cursor in place until the text appears.',
             ),
           ]
         : []),
@@ -633,7 +665,10 @@ async function help() {
       para(
         'Select text in the editor and choose Rewrite. Windows selection commands can be enabled separately in Settings.',
       ),
-      para('Closing the window hides Voxa. Choose Quit Voxa from the system tray to exit.'),
+      para('Closing the window hides Voxa. Choose Quit Voxa from the tray or menu bar to exit.'),
+      ...(isMac() || isWindows()
+        ? [para('Turn on Start at login in Settings to keep Voxa available after you sign in.')]
+        : []),
     ],
     'Got it',
     '',
@@ -641,6 +676,7 @@ async function help() {
 }
 function wire() {
   menu();
+  window.addEventListener('focus', () => refreshLogin?.());
   if (isMac()) {
     $('mac-setup').onclick = () => configureMac(true);
     bridge.onMacStatus(updateMacStatus);

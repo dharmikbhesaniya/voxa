@@ -6,8 +6,7 @@ const { createInterface } = require('node:readline');
 
 const TOKEN = /^[0-9a-f]{32}$/;
 const MAX_BYTES = 256 * 1024;
-const UNAVAILABLE =
-  'Windows shortcut unavailable. Pick a different function key or use the record button.';
+const UNAVAILABLE = 'Windows shortcut unavailable. Pick another talk key or use the record button.';
 const decode = (value) => Buffer.from(value, 'base64').toString('utf8');
 
 function createNative({ onEvent, platform = process.platform, launch = spawn }) {
@@ -33,7 +32,12 @@ function createNative({ onEvent, platform = process.platform, launch = spawn }) 
 
   function start(key = 'F8') {
     close(session, false);
-    if (platform !== 'win32' || typeof key !== 'string' || !/^F(?:[6-9]|1[01])$/.test(key)) {
+    const volume = key === 'VolumeUp' || key === 'VolumeDown';
+    if (
+      platform !== 'win32' ||
+      typeof key !== 'string' ||
+      (!volume && !/^F(?:[6-9]|1[01])$/.test(key))
+    ) {
       onEvent('unavailable', UNAVAILABLE);
       return Promise.resolve(false);
     }
@@ -73,7 +77,11 @@ function createNative({ onEvent, platform = process.platform, launch = spawn }) 
           ready(true);
         } else if (line === 'failed') {
           fail();
-        } else if (s.active && (line === 'down' || line === 'up' || (line === 'cancel' && recording))) {
+        } else if (
+          s.active &&
+          ((volume ? line === 'hold-down' || line === 'hold-up' : line === 'down' || line === 'up') ||
+            (line === 'cancel' && recording))
+        ) {
           onEvent(line);
         } else {
           const split = line.indexOf('\t');
@@ -117,17 +125,18 @@ function createNative({ onEvent, platform = process.platform, launch = spawn }) 
       if (!TOKEN.test(id) || !name) return { id: '', app: '' };
       return { id, app: decode(name) };
     },
-    async paste(id, text) {
+    async paste(id, text, allowClipboard = false) {
       if (
         typeof id !== 'string' ||
         !TOKEN.test(id) ||
         typeof text !== 'string' ||
         !text ||
         text.includes('\0') ||
+        (allowClipboard !== true && (text.length > 1024 || /[\p{Cc}\u2028\u2029]/u.test(text))) ||
         Buffer.byteLength(text) > MAX_BYTES
       )
         return false;
-      return (await request('paste', id, text)) === 'ok';
+      return (await request(allowClipboard === true ? 'paste' : 'type', id, text)) === 'ok';
     },
     async selection(id) {
       if (typeof id !== 'string' || !TOKEN.test(id)) return '';
