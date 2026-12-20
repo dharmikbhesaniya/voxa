@@ -1,22 +1,111 @@
 // Offline transcript editing. Nothing in this module reads a selection, performs
 // an action, or looks up data outside the arguments to these pure functions.
-const styles = new Set(['natural', 'verbatim', 'casual', 'formal', 'email', 'notes', 'code', 'prompt']);
+const styles = new Set([
+  'natural',
+  'verbatim',
+  'casual',
+  'very_casual',
+  'formal',
+  'excited',
+  'email',
+  'notes',
+  'code',
+  'prompt',
+]);
 const profiles = {
-  email: ['outlook', 'olk', 'mail', 'thunderbird', 'gmail', 'mail.google.com'],
-  casual: ['discord', 'slack', 'whatsapp', 'telegram', 'teams', 'ms-teams', 'messages', 'signal'],
+  email: [
+    'outlook',
+    'olk',
+    'mail',
+    'thunderbird',
+    'superhuman',
+    'gmail',
+    'mail.google.com',
+    'outlook.live.com',
+    'outlook.office.com',
+    'mail.proton.me',
+    'app.fastmail.com',
+    'com.apple.mail',
+    'com.microsoft.outlook',
+    'org.mozilla.thunderbird',
+    'com.superhuman.electron',
+  ],
+  casual: [
+    'slack',
+    'teams',
+    'ms-teams',
+    'microsoft teams',
+    'chat.google.com',
+    'app.slack.com',
+    'teams.microsoft.com',
+    'linear',
+    'linear.app',
+    'com.tinyspeck.slackmacgap',
+    'com.microsoft.teams2',
+    'com.microsoft.teams',
+  ],
+  very_casual: [
+    'discord',
+    'discord.com',
+    'whatsapp',
+    'web.whatsapp.com',
+    'telegram',
+    'web.telegram.org',
+    'messages',
+    'messages.google.com',
+    'signal',
+    'com.apple.mobilesms',
+    'net.whatsapp.whatsapp',
+    'ru.keepcoder.telegram',
+    'org.whispersystems.signal-desktop',
+    'com.hnc.discord',
+  ],
   code: [
     'code',
     'code - insiders',
     'visual studio code',
     'cursor',
     'windsurf',
+    'antigravity',
+    'antigravity ide',
     'devenv',
     'xcode',
     'idea64',
+    'github.com',
+    'gitlab.com',
+    'com.microsoft.vscode',
+    'com.todesktop.230313mzl4w4u92',
+    'com.exafunction.windsurf',
+    'com.apple.dt.xcode',
   ],
-  prompt: ['chatgpt', 'chatgpt.com', 'claude', 'claude.ai', 'codex', 'copilot'],
-  notes: ['notion', 'obsidian', 'onenote', 'notes'],
-  verbatim: ['terminal', 'windowsterminal', 'powershell', 'pwsh', 'cmd', 'iterm2'],
+  prompt: [
+    'chatgpt',
+    'chatgpt.com',
+    'claude',
+    'claude.ai',
+    'gemini.google.com',
+    'perplexity.ai',
+    'aistudio.google.com',
+    'codex',
+    'copilot',
+    'com.openai.chat',
+    'com.anthropic.claudefordesktop',
+  ],
+  notes: [
+    'notion',
+    'notion.so',
+    'notion.id',
+    'obsidian',
+    'md.obsidian',
+    'onenote',
+    'notes',
+    'com.apple.notes',
+    'docs.google.com',
+    'confluence.atlassian.net',
+    'com.microsoft.word',
+    'com.apple.iwork.pages',
+  ],
+  verbatim: ['terminal', 'windowsterminal', 'powershell', 'pwsh', 'cmd', 'iterm2', 'warp', 'ghostty'],
 };
 
 const appId = (name) =>
@@ -25,16 +114,48 @@ const appId = (name) =>
     .toLowerCase()
     .split(/[\\/]/)
     .pop()
+    .replace(/^www\./, '')
     .replace(/\.(exe|app)$/, '');
 
-/** Exact, case-insensitive app/executable matches. User profiles override defaults. */
-export function resolveStyle(appName, rules = {}) {
-  const id = appId(appName ?? '');
-  if (!id) return 'natural';
-  for (const [name, style] of Object.entries(rules)) {
-    if (id === appId(name) && styles.has(style)) return style;
+const categoryNames = {
+  email: 'Email',
+  casual: 'Work messaging',
+  very_casual: 'Personal messaging',
+  code: 'Code',
+  prompt: 'AI',
+  notes: 'Document',
+  verbatim: 'Terminal',
+};
+
+function candidates(appInfo) {
+  if (!appInfo) return [];
+  if (typeof appInfo === 'string') return [appId(appInfo)].filter(Boolean);
+  return [appInfo.domain, appInfo.bundleId, appInfo.app].map(appId).filter(Boolean);
+}
+
+/** Exact, case-insensitive domain, bundleId, or app/executable matches. User rules override defaults. */
+export function resolveStyle(appInfo, rules = {}) {
+  const ids = candidates(appInfo);
+  if (!ids.length) return 'natural';
+  for (const id of ids) {
+    for (const [name, style] of Object.entries(rules)) {
+      if (id === appId(name) && styles.has(style)) return style;
+    }
   }
-  return Object.keys(profiles).find((key) => profiles[key].includes(id)) ?? 'natural';
+  for (const id of ids) {
+    const match = Object.keys(profiles).find((key) => profiles[key].includes(id));
+    if (match) return match;
+  }
+  return 'natural';
+}
+
+export function resolveCategory(appInfo) {
+  const ids = candidates(appInfo);
+  for (const id of ids) {
+    const match = Object.keys(profiles).find((key) => profiles[key].includes(id));
+    if (match) return categoryNames[match] || 'Other';
+  }
+  return 'Other';
 }
 
 const escape = (s) => s.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
@@ -74,8 +195,25 @@ function literals(input) {
   return { hide, reveal };
 }
 
+function expandVariables(text) {
+  if (!text.includes('{')) return text;
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const date = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
+  const time = pad(now.getHours()) + ':' + pad(now.getMinutes());
+  const weekday = now.toLocaleDateString(undefined, { weekday: 'long' });
+  const vars = {
+    '{date}': date,
+    '{time}': time,
+    '{datetime}': date + ' ' + time,
+    '{weekday}': weekday,
+  };
+  return text.replace(/\{(?:date|time|datetime|weekday)\}/gi, (match) => vars[match.toLowerCase()] ?? match);
+}
+
 function personalize(text, { dictionary = [], snippets = [], context = '' }, hide) {
   const lookup = new Map();
+  const snippetKeys = new Set();
   // Only borrow the spelling of an explicitly supplied identifier. No
   // surrounding text is ever inserted as a completion.
   for (const [token] of context.slice(0, 8192).matchAll(/[\p{L}_][\p{L}\p{M}\p{N}_]*/gu)) {
@@ -89,10 +227,18 @@ function personalize(text, { dictionary = [], snippets = [], context = '' }, hid
       token,
     );
   }
-  for (const pair of [...dictionary, ...snippets]) {
+  for (const pair of dictionary) {
     if (typeof pair?.from !== 'string' || typeof pair.to !== 'string') continue;
     const key = pair.from.trim().toLowerCase();
     if (key) lookup.set(key, pair.to);
+  }
+  for (const pair of snippets) {
+    if (typeof pair?.from !== 'string' || typeof pair.to !== 'string') continue;
+    const key = pair.from.trim().toLowerCase();
+    if (key) {
+      lookup.set(key, pair.to);
+      snippetKeys.add(key);
+    }
   }
   if (!lookup.size) return text;
   // Keep the Unicode boundary checks outside the alternatives so dictionaries
@@ -108,7 +254,9 @@ function personalize(text, { dictionary = [], snippets = [], context = '' }, hid
   if (cjk.length) pattern.push(cjk.join('|'));
   let length = text.length;
   return text.replace(new RegExp(pattern.join('|'), 'giu'), (match) => {
-    const replacement = lookup.get(match.toLowerCase()) ?? match;
+    const key = match.toLowerCase();
+    let replacement = lookup.get(key) ?? match;
+    if (snippetKeys.has(key)) replacement = expandVariables(replacement);
     length += replacement.length - match.length;
     if (length > 200_000)
       throw new RangeError('Expanded text is too long. Shorten your snippet or dictation.');
@@ -457,7 +605,7 @@ function formal(text) {
 function emailLayout(text) {
   return text
     .replace(
-      /^(hi|hello|dear|hey),? ([\p{L}\p{M}\p{Co}'-]+(?: [\p{L}\p{M}\p{Co}'-]+(?=[,!]))?)[,.!]?\s+(?=\S)/iu,
+      /^(hi|hello|dear|hey|good morning|good afternoon|good evening),? ([\p{L}\p{M}\p{Co}'-]+(?: [\p{L}\p{M}\p{Co}'-]+(?=[,!]))?)[,.!]?\s+(?=\S)/iu,
       (raw, greeting, who) => {
         if (/^(?:can|could|did|do|how|this|what|would|please|will|thanks|there's|i|you|we)\b/i.test(who))
           return raw;
@@ -470,10 +618,98 @@ function emailLayout(text) {
       },
     )
     .replace(
-      /([.!?]|,?) +((?:best|kind) regards|thank you|thanks)[.!]?$/i,
-      (_, mark, close) => (mark === ',' ? '' : mark) + '\n\n' + capitalize(close),
+      /([.!?]|,?) +((?:best|kind|warm) regards|regards|sincerely|cheers|all the best|talk soon|take care|thank you|thanks)(?:,? +([\p{Lu}][\p{L}'-]+))?[.!]?$/iu,
+      (_, mark, close, sender) => {
+        const prefix = (mark === ',' ? '' : mark) + '\n\n' + capitalize(close);
+        if (sender && !/^(for|you|everyone|all|again|so)$/i.test(sender)) {
+          return prefix + ',\n' + capitalize(sender);
+        }
+        return prefix;
+      },
     );
 }
+
+const DISCOURSE_START =
+  /^(?:on another note|moving on(?: to)?|shifting gears|separately|another thing|one more thing|on a related note|switching topics|as for|in summary|to summarize|in conclusion|to wrap up|overall|bottom line|in short)\b/i;
+const INCOMPLETE_END = /\b(?:um|uh|erm|and|but|or|because|so|to|of|with|the|a|an|for|that|which)$/i;
+const wordCount = (s) => (s.trim() ? s.trim().split(/\s+/).length : 0);
+
+/**
+ * Deterministic multi-signal paragraph formatting:
+ * 1) Discourse/topic-shift cues at sentence starts (prior paragraph >= 15 words)
+ * 2) Long-text readability splitting for prose styles (>= 5 sentences or >= 100 words)
+ * 3) Optional pause-gap paragraph hints from Whisper VAD chunks (gapBeforeMs >= 2500, or >= 2000 after terminal mark)
+ */
+export function smartParagraphs(text, { style = 'natural', autoParagraphs = true, segments = null } = {}) {
+  if (!autoParagraphs || !['natural', 'formal', 'email', 'prompt'].includes(style)) return text;
+  if (!text || text.length < 40) return text;
+
+  // Apply silence-gap hints first if chunk timing metadata is provided.
+  let working = text;
+  if (Array.isArray(segments) && segments.length > 1) {
+    const built = [];
+    let currentWords = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const segText = String(segments[i]?.text || '').trim();
+      if (!segText) continue;
+      if (built.length) {
+        const prev = built[built.length - 1];
+        const gap = Number(segments[i]?.gapBeforeMs || 0);
+        const endsSentence = /[.!?।。！？]["”’)]*$/u.test(prev);
+        const complete = !INCOMPLETE_END.test(prev.replace(/[.!?,;:]+$/, ''));
+        if (
+          complete &&
+          currentWords >= 8 &&
+          (gap >= 2500 || (endsSentence && gap >= 2000))
+        ) {
+          built.push('\n\n' + segText);
+          currentWords = wordCount(segText);
+          continue;
+        }
+      }
+      built.push((built.length ? ' ' : '') + segText);
+      currentWords += wordCount(segText);
+    }
+    if (built.length) working = built.join('');
+  }
+
+  // Split prose paragraphs on topic-shift cues and wall-of-text length bounds.
+  const out = [];
+  for (const block of working.split(/\n{2,}/)) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    if (/\n/.test(trimmed) || listPrefix.test(trimmed)) {
+      out.push(trimmed);
+      continue;
+    }
+    const sentences = trimmed.split(/(?<=[.!?।。！？])\s+(?=\S)/u);
+    if (sentences.length < 2) {
+      out.push(trimmed);
+      continue;
+    }
+    let current = [];
+    let curWords = 0;
+    for (let i = 0; i < sentences.length; i++) {
+      const s = sentences[i];
+      const sw = wordCount(s);
+      const isShift = curWords >= 15 && DISCOURSE_START.test(s);
+      const tooLong = current.length >= 4 || curWords >= 85;
+      const remainingWords = sentences.slice(i).reduce((n, x) => n + wordCount(x), 0);
+      if (current.length && (isShift || (tooLong && curWords >= 45 && remainingWords >= 12))) {
+        out.push(current.join(' '));
+        current = [s];
+        curWords = sw;
+      } else {
+        current.push(s);
+        curWords += sw;
+      }
+    }
+    if (current.length) out.push(current.join(' '));
+  }
+  return out.join('\n\n').replace(/\n{3,}/g, '\n\n');
+}
+
+const excitedStop = /\b(?:not|never|unfortunately|sorry|issue|error|bug|failed|problem|bad|wrong|cancelled|delayed|died|broken)\b/i;
 
 const question =
   /^(?:who|where|what|why|when|how|which|can|could|do|did|are|would|will|should|is|does|have|has)\b\s+(?:do|does|did|can|could|would|should|are|is|have|has|will|i|you|he|she|we|they|it|this|that|there|the)\b/i;
@@ -489,13 +725,25 @@ function sentence(line, { style, lang, english, reveal }) {
   const visible = reveal(line);
   // Don't alter a stand-alone literal, code identifier, snippet or link.
   if (/^\p{Co}$/u.test(line)) return line;
+  if (style === 'very_casual') {
+    // Lowercase sentence starts (preserve acronyms/code literals/I) and drop trailing period.
+    line = line.replace(/(^|[.!?]\s+)(\p{Lu})(?=\p{Ll})/gu, (_, boundary, c) => boundary + c.toLowerCase());
+    if (!/\b[A-Z]\.$/.test(line)) line = line.replace(/\.$/, '');
+    if (english && question.test(line) && !/[?!]$/.test(visible)) return line + '?';
+    return line;
+  }
   const short = style === 'casual' && line.split(/\s+/).length <= 10;
   line = line.replace(
     /(^|[.!?。！？।]\s+)(\S+)/gu,
     (_, boundary, token) => boundary + capitalize(token),
   );
   if (short && !/\b[A-Z]\.$/.test(line)) line = line.replace(/\.$/, '');
-  if (/[\p{P}\p{S}]["”’)\]}]*$/u.test(visible) && !/[%€$]$/.test(visible)) return line;
+  if (/[\p{P}\p{S}]["”’)\]}]*$/u.test(visible) && !/[%€$]$/.test(visible)) {
+    if (style === 'excited' && english && !question.test(line) && !excitedStop.test(visible)) {
+      return line.replace(/\.$/, '!');
+    }
+    return line;
+  }
   const cjk =
     lang === 'ja' ||
     lang === 'zh' ||
@@ -503,6 +751,7 @@ function sentence(line, { style, lang, english, reveal }) {
   if (cjk) return line + '。';
   if (english && question.test(line)) return line + '?';
   if (short) return line;
+  if (style === 'excited' && english && !excitedStop.test(visible)) return line + '!';
   return line + (/[\p{Script=Devanagari}]$/u.test(visible) ? '।' : '.');
 }
 
@@ -593,6 +842,16 @@ export function formatText(input, options = {}) {
       /([.!?]) +(?=(?:requirements|constraints|context|output|examples):)/gi,
       '$1\n\n',
     );
+  if (options.autoParagraphs === true || Array.isArray(options.segments)) {
+    text = smartParagraphs(text, {
+      style,
+      autoParagraphs: options.autoParagraphs !== false,
+      segments: options.segments,
+    });
+  }
+  if (options.targetRole === 'AXSearchField') {
+    text = text.replace(/\n+/g, ' ').replace(/ {2,}/g, ' ').trim();
+  }
   return reveal(text) + trailingBreak;
 }
 

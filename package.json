@@ -8,13 +8,13 @@
   "type": "module",
   "author": "Voxa Local contributors",
   "scripts": {
-    "prestart": "node scripts/icons.mjs && node desktop/windows/build.cjs",
+    "prestart": "node scripts/icons.mjs && node desktop/windows/build.cjs && node desktop/mac/build.cjs",
     "start": "electron .",
     "test": "node --test test/*.test.mjs",
     "bench": "node scripts/benchmark.mjs",
-    "dist": "node scripts/icons.mjs && node desktop/windows/build.cjs && electron-builder --publish never",
-    "pack": "node scripts/icons.mjs && node desktop/windows/build.cjs && electron-builder --dir --publish never",
-    "smoke": "node scripts/icons.mjs && node desktop/windows/build.cjs && node scripts/smoke.mjs",
+    "dist": "node scripts/icons.mjs && node desktop/windows/build.cjs && node desktop/mac/build.cjs && electron-builder --publish never",
+    "pack": "node scripts/icons.mjs && node desktop/windows/build.cjs && node desktop/mac/build.cjs && electron-builder --dir --publish never",
+    "smoke": "node scripts/icons.mjs && node desktop/windows/build.cjs && node desktop/mac/build.cjs && node scripts/smoke.mjs",
     "format": "prettier --single-quote --print-width 105 --write src desktop test scripts"
   },
   "dependencies": {
@@ -55,6 +55,12 @@
       ]
     },
     "mac": {
+      "extraResources": [
+        {
+          "from": "desktop/mac/voxa-loopback",
+          "to": "desktop/mac/voxa-loopback"
+        }
+      ],
       "target": [
         {
           "target": "zip",
@@ -77,7 +83,7 @@
         "NSBluetoothAlwaysUsageDescription": null,
         "NSBluetoothPeripheralUsageDescription": null,
         "NSCameraUsageDescription": null,
-        "NSAudioCaptureUsageDescription": null,
+        "NSAudioCaptureUsageDescription": "Record meeting system audio locally on your device to create notes without a bot.",
         "NSMicrophoneUsageDescription": "Record speech to transcribe it locally on your device."
       }
     },

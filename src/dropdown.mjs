@@ -20,6 +20,8 @@ function findSelect(target) {
   return null;
 }
 
+let installed = false;
+
 export function installDropdowns() {
   let menu = null;
   let search = null;
@@ -30,7 +32,6 @@ export function installDropdowns() {
   let typeBuffer = '';
   let typeTimer = null;
   let suppressFor = null;
-  let installed = false;
 
   if (installed) return;
   installed = true;

@@ -468,13 +468,19 @@ progress::-webkit-progress-value {
 .below {
   margin: 8px 1px;
 }
-#learn {
+#learn,
+#retry {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 6px 14px;
   background: var(--mint);
   font-size: 13px;
+}
+#retry {
+  background: #fff4dc;
+  color: #6b451a;
 }
 dialog {
   border: 1px solid var(--line);

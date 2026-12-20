@@ -75,7 +75,14 @@ function createSpeech(cacheDir, onProgress = () => {}) {
     },
     async transcribe(
       samples,
-      { model = 'base', language = 'auto', translate = false, prompt = '' } = {},
+      {
+        model = 'base',
+        language = 'auto',
+        translate = false,
+        prompt = '',
+        whisperMode = false,
+        includeSegments = false,
+      } = {},
     ) {
       validateModel(model);
       if (!(samples instanceof Float32Array) || samples.length > maxSamples) {
@@ -92,6 +99,8 @@ function createSpeech(cacheDir, onProgress = () => {}) {
         samples,
         language,
         translate: translate === true,
+        whisperMode: whisperMode === true,
+        includeSegments: includeSegments === true,
         prompt: prompt.slice(0, 1024),
       });
     },

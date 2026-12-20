@@ -97,6 +97,7 @@ test('only user context and desired spellings enter the bounded recognition prom
     model: 'small',
     language: 'es',
     translate: true,
+    whisperMode: false,
     prompt: 'userId, Voxa, Dharmik',
   });
   assert.equal(speechOptions(data, 'a'.repeat(2000)).prompt, 'a'.repeat(1024));
@@ -104,6 +105,7 @@ test('only user context and desired spellings enter the bounded recognition prom
     model: 'small',
     language: 'es',
     translate: false,
+    whisperMode: false,
     prompt: '',
   });
   data.settings.style = 'verbatim';
@@ -120,11 +122,20 @@ test('automatic app profiles yield to explicit styles and terminal verbatim bypa
   const text = 'um i cant open vox a';
   assert.deepEqual(transcript(text, data, 'slack', ''), {
     style: 'formal',
+    category: 'Work messaging',
     text: 'I cannot open Voxa.',
   });
-  assert.deepEqual(transcript(text, data, 'cmd.exe', ''), { style: 'verbatim', text });
+  assert.deepEqual(transcript(text, data, 'cmd.exe', ''), {
+    style: 'verbatim',
+    category: 'Terminal',
+    text,
+  });
   data.settings.style = 'casual';
-  assert.deepEqual(transcript(text, data, 'slack', ''), { style: 'casual', text: "I can't open Voxa" });
+  assert.deepEqual(transcript(text, data, 'slack', ''), {
+    style: 'casual',
+    category: 'Work messaging',
+    text: "I can't open Voxa",
+  });
 });
 
 test('translation formats English output without changing the speech language', () => {

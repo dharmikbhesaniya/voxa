@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { commands, formatText, resolveStyle, transformText } from '../src/intelligence.mjs';
+import {
+  commands,
+  formatText,
+  resolveStyle,
+  resolveCategory,
+  smartParagraphs,
+  transformText,
+} from '../src/intelligence.mjs';
 
 test('raw transcripts are an exact bypass even with snippets, corrections and commands enabled', () => {
   const text = '  um I kind of like this, actually that\r\nnew line press enter!  ';
@@ -114,6 +121,11 @@ test('snippet output is literal even inside markup and cannot trigger commands o
     () => formatText('x '.repeat(20), { snippets: [{ from: 'x', to: 'z'.repeat(16000) }] }),
     /too long/,
   );
+  // Dynamic snippet variables expand cleanly while staying non-re-entrant.
+  const stamp = formatText('stamp', {
+    snippets: [{ from: 'stamp', to: '{date} {time} ({weekday})' }],
+  });
+  assert.match(stamp, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \([A-Za-z]+\)$/);
 });
 
 test('context only restores identifiers that appear in the dictation', () => {
@@ -195,4 +207,67 @@ test('explicit transformations allow only supported operations', () => {
   assert.equal(transformText('new line press enter', 'Clean up'), 'New line press enter.');
   assert.equal(transformText('very   good', 'Trim spaces'), 'very good');
   assert.throws(() => transformText('text', 'unknown request'), RangeError);
+});
+
+test('app/domain taxonomy recognizes bundle IDs, browser hosts, and new style presets', () => {
+  assert.equal(resolveStyle({ app: 'Google Chrome', bundleId: 'com.google.Chrome', domain: 'mail.google.com' }), 'email');
+  assert.equal(resolveStyle({ app: 'Safari', bundleId: 'com.apple.Safari', domain: 'web.whatsapp.com' }), 'very_casual');
+  assert.equal(resolveStyle({ app: 'Arc', bundleId: 'company.thebrowser.Browser', domain: 'chatgpt.com' }), 'prompt');
+  assert.equal(resolveStyle({ app: 'Slack', bundleId: 'com.tinyspeck.slackmacgap' }), 'casual');
+  assert.equal(resolveStyle({ app: 'Antigravity IDE', bundleId: 'com.google.antigravity' }), 'code');
+  assert.equal(resolveStyle({ app: 'Google Chrome', domain: 'docs.google.com' }), 'notes');
+  assert.equal(
+    resolveStyle({ app: 'Chrome', domain: 'mail.google.com' }, { 'mail.google.com': 'formal' }),
+    'formal',
+  );
+  assert.equal(resolveCategory({ domain: 'claude.ai' }), 'AI');
+  assert.equal(resolveCategory({ domain: 'web.whatsapp.com' }), 'Personal messaging');
+  assert.equal(resolveCategory({ bundleId: 'com.microsoft.teams2' }), 'Work messaging');
+  assert.equal(resolveCategory({ domain: 'mail.google.com' }), 'Email');
+  assert.equal(resolveCategory({ domain: 'docs.google.com' }), 'Document');
+  assert.equal(resolveCategory({ bundleId: 'com.microsoft.VSCode' }), 'Code');
+  assert.equal(resolveCategory({ app: 'UnknownApp' }), 'Other');
+
+  assert.equal(formatText('Heading out now.', { style: 'very_casual' }), 'heading out now');
+  assert.equal(formatText('Great work today.', { style: 'excited' }), 'Great work today!');
+  assert.equal(formatText('Sorry there was an error.', { style: 'excited' }), 'Sorry there was an error.');
+  assert.equal(
+    formatText('hi alex the build is ready best regards dharmik', { style: 'email' }),
+    'Hi Alex,\n\nThe build is ready.\n\nBest regards,\nDharmik.',
+  );
+});
+
+test('smartParagraphs splits on silence gaps, topic-shift cues, and long prose with guards', () => {
+  const byGap = smartParagraphs('First paragraph has enough words to stand alone.', {
+    style: 'natural',
+    segments: [
+      { text: 'First paragraph has enough words to stand alone.', gapBeforeMs: 0 },
+      { text: 'Second paragraph begins after a long pause.', gapBeforeMs: 2800 },
+    ],
+  });
+  assert.equal(byGap, 'First paragraph has enough words to stand alone.\n\nSecond paragraph begins after a long pause.');
+
+  const incomplete = smartParagraphs('We went to the store because', {
+    style: 'natural',
+    segments: [
+      { text: 'We went to the store because', gapBeforeMs: 0 },
+      { text: 'we needed fresh coffee beans today.', gapBeforeMs: 3000 },
+    ],
+  });
+  assert.ok(!incomplete.includes('\n\n'));
+
+  const topic = smartParagraphs(
+    'We reviewed the entire launch checklist for the new release today and every test passed without any issues. On another note, the marketing team needs updated screenshots before Friday morning.',
+    { style: 'natural' },
+  );
+  assert.equal(
+    topic,
+    'We reviewed the entire launch checklist for the new release today and every test passed without any issues.\n\nOn another note, the marketing team needs updated screenshots before Friday morning.',
+  );
+
+  assert.equal(formatText('a b c', { style: 'verbatim', autoParagraphs: true }), 'a b c');
+  assert.equal(
+    formatText('hello world\nsecond line', { targetRole: 'AXSearchField', style: 'natural' }),
+    'Hello world. Second line.',
+  );
 });

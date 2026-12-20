@@ -3,6 +3,7 @@ dist/
 *.log
 .cache/
 desktop/windows/VoxaBridge.exe
+desktop/mac/voxa-loopback
 .env*
 .DS_Store
 coverage/

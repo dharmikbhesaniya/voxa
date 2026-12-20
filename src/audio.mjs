@@ -40,6 +40,7 @@ export async function record({
   onLimit,
   onError,
   maxSeconds = MAX_SECONDS,
+  whisperMode = false,
   signal,
 } = {}) {
   signal?.throwIfAborted();
@@ -164,6 +165,12 @@ export async function record({
       if (data === null) return close();
       if (count === limit) return;
       const samples = data.subarray(0, limit - count);
+      if (whisperMode) {
+        // Gentle boost for quiet close-mic speech with safe clamping.
+        for (let i = 0; i < samples.length; i++) {
+          samples[i] = Math.max(-1, Math.min(1, samples[i] * 1.8));
+        }
+      }
       chunks.push(samples);
       count += samples.length;
       if (state !== 'recording') return;

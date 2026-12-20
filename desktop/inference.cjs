@@ -182,7 +182,7 @@ if (parentPort)
       });
       return;
     }
-    const { id, samples, model, allowDownload } = job;
+    const { id, samples, model, allowDownload, whisperMode } = job;
     const controller = new AbortController();
     jobs.set(id, controller);
     const { signal } = controller;
@@ -196,9 +196,13 @@ if (parentPort)
     tail = tail.then(async () => {
       try {
         signal.throwIfAborted();
-        const chunks = samples ? splitSpeech(samples) : [];
-        if (!samples || chunks.length) await prepare(model, allowDownload, signal, progress);
-        const text = samples ? await decode(chunks, job, signal, progress) : undefined;
+        const rawChunks = samples ? splitSpeech(samples, whisperMode === true) : [];
+        const metaChunks =
+          samples && job.includeSegments ? splitSpeechWithMeta(samples, whisperMode === true) : null;
+        if (!samples || rawChunks.length) await prepare(model, allowDownload, signal, progress);
+        const text = samples
+          ? await decode(metaChunks || rawChunks, job, signal, progress)
+          : undefined;
         parentPort.postMessage({ id, text });
       } catch (error) {
         const message =
@@ -213,10 +217,90 @@ if (parentPort)
     });
   });
 
+function splitSpeechWithMeta(samples, whisperMode = false) {
+  const frame = 320; // 20 ms
+  const threshold = whisperMode ? 0.0007 ** 2 : 0.002 ** 2;
+  const levels = [];
+  for (let i = 0; i < samples.length; i += frame) {
+    let total = 0,
+      power = 0;
+    const length = Math.min(frame, samples.length - i);
+    for (let j = i; j < i + length; j++) {
+      const value = samples[j];
+      if (!Number.isFinite(value) || Math.abs(value) > 1.01) throw new Error('Invalid audio samples.');
+      total += value;
+      power += value * value;
+    }
+    levels.push(Math.max(0, power / length - (total / length) ** 2));
+  }
+
+  // Split on silences >= 1.8 s (90 frames) or near 22-28 s to keep Whisper bounded
+  // and preserve real inter-paragraph pauses as gapBeforeMs.
+  const runs = [];
+  let inRun = false;
+  let runStart = 0;
+  let runEnd = 0;
+  let runActive = 0;
+  let silence = 0;
+  for (let i = 0; i < levels.length; i++) {
+    const voiced = levels[i] >= threshold;
+    if (voiced) {
+      if (!inRun) {
+        inRun = true;
+        runStart = i;
+        runActive = 0;
+      }
+      runEnd = i;
+      runActive++;
+      silence = 0;
+    } else if (inRun) {
+      silence++;
+      if (silence >= 90) {
+        if (runActive >= 4) runs.push([runStart, runEnd + 1]);
+        inRun = false;
+        silence = 0;
+      }
+    }
+  }
+  if (inRun && runActive >= 4) runs.push([runStart, runEnd + 1]);
+
+  const segments = [];
+  let prevEndFrame = null;
+  for (const [rs, re] of runs) {
+    let cur = rs;
+    while (cur < re) {
+      let end = re;
+      if (end - cur > 1500) {
+        let best = Infinity;
+        end = cur + 1400;
+        for (let i = end; i >= cur + 1100; i--) {
+          const energy = levels[i - 2] + levels[i - 1] + levels[i] + levels[i + 1];
+          if (energy < best) {
+            best = energy;
+            end = i;
+          }
+        }
+      }
+      const sFrame = Math.max(0, cur - 12);
+      const eFrame = Math.min(levels.length, end + 13);
+      const gapBeforeMs = prevEndFrame === null ? 0 : Math.max(0, (cur - prevEndFrame) * 20);
+      segments.push({
+        audio: samples.subarray(sFrame * frame, eFrame * frame),
+        startMs: sFrame * 20,
+        endMs: eFrame * 20,
+        gapBeforeMs,
+      });
+      prevEndFrame = end;
+      cur = end;
+    }
+  }
+  return segments;
+}
+
 // A light energy gate for 16 kHz mono PCM. Measure variation, so DC offset or
 // a single click cannot turn an empty recording into a fabricated transcript.
 // Bound memory by slicing near a quiet spot before Whisper's 30-second limit.
-function splitSpeech(samples) {
+function splitSpeech(samples, whisperMode = false) {
   const frame = 320; // 20 ms
   const levels = [];
   for (let i = 0; i < samples.length; i += frame) {
@@ -246,11 +330,12 @@ function splitSpeech(samples) {
         }
       }
     }
+    const threshold = whisperMode ? 0.0007 ** 2 : 0.002 ** 2;
     let first,
       last,
       active = 0;
     for (let i = start; i < end; i++) {
-      if (levels[i] < 0.002 ** 2) continue;
+      if (levels[i] < threshold) continue;
       first ??= i;
       last = i;
       active++;
@@ -311,8 +396,8 @@ function splitOverflow(chunk) {
   return [chunk.subarray(0, cut), chunk.subarray(cut)];
 }
 
-async function decode(chunks, { language, prompt, translate }, signal, progress) {
-  if (!chunks.length) return '';
+async function decode(chunks, { language, prompt, translate, includeSegments }, signal, progress) {
+  if (!chunks.length) return includeSegments ? { text: '', segments: [] } : '';
   const { tokenizer, processor, model } = recognizer;
   const config = model.generation_config;
   let languageId = config.lang_to_id['<|' + language + '|>'];
@@ -323,8 +408,10 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
     .slice(0, 64);
   const prefix = prompt.trim() && context.length ? [config.prev_sot_token_id, ...context] : [];
   const result = [];
+  const segResults = [];
   for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
+    const entry = chunks[i];
+    const chunk = entry instanceof Float32Array ? entry : entry.audio;
     signal.throwIfAborted();
     progress('Transcribing locally', Math.floor((i * 100) / chunks.length));
     const { input_features } = await processor(chunk);
@@ -373,7 +460,17 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
     }
     if (!tokens) throw new Error('Repetitive speech result. Try a larger model or a shorter recording.');
     if (Number(tokens.at(-1)) !== config.eos_token_id) {
-      chunks.splice(i, 1, ...splitOverflow(chunk));
+      const parts = splitOverflow(chunk).map((audio, idx) =>
+        entry instanceof Float32Array
+          ? audio
+          : {
+              audio,
+              startMs: idx === 0 ? entry.startMs : entry.startMs + Math.round((entry.endMs - entry.startMs) / 2),
+              endMs: idx === 0 ? entry.startMs + Math.round((entry.endMs - entry.startMs) / 2) : entry.endMs,
+              gapBeforeMs: idx === 0 ? entry.gapBeforeMs : 0,
+            },
+      );
+      chunks.splice(i, 1, ...parts);
       i--;
       continue;
     }
@@ -382,10 +479,21 @@ async function decode(chunks, { language, prompt, translate }, signal, progress)
       throw new Error(
         'The model returned an incomplete character. Try a different model or a shorter recording.',
       );
-    if (text) result.push(text);
+    if (text) {
+      result.push(text);
+      if (includeSegments) {
+        segResults.push({
+          text,
+          startMs: entry instanceof Float32Array ? 0 : entry.startMs,
+          endMs: entry instanceof Float32Array ? 0 : entry.endMs,
+          gapBeforeMs: entry instanceof Float32Array ? 0 : entry.gapBeforeMs,
+        });
+      }
+    }
   }
   progress('Transcribed locally', 100);
-  return result.join(' ');
+  const joined = result.join(' ');
+  return includeSegments ? { text: joined, segments: segResults } : joined;
 }
 
 // Worker internals for deterministic cache/integrity and segmentation tests.

@@ -234,6 +234,176 @@
   color: var(--accent);
   font-weight: 600;
 }
+.lib-metrics-sub {
+  margin-bottom: 14px;
+}
+.lib-heatmap-card {
+  margin-top: 14px;
+}
+.lib-heatmap {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 14px;
+}
+.lib-heat-cell {
+  aspect-ratio: 1;
+  border-radius: 5px;
+  background: #edf1ef;
+}
+.lib-heat-cell[data-level='1'] {
+  background: #c8ebd9;
+}
+.lib-heat-cell[data-level='2'] {
+  background: #8ad6b4;
+}
+.lib-heat-cell[data-level='3'] {
+  background: #3aa986;
+}
+.lib-heat-cell[data-level='4'] {
+  background: var(--accent);
+}
+.voxa-meetings {
+  display: grid;
+  gap: 16px;
+}
+.meet-card {
+  padding: 20px 22px;
+  display: grid;
+  gap: 14px;
+}
+.meet-head {
+  align-items: flex-start;
+  gap: 14px;
+}
+.meet-pill {
+  background: var(--mint);
+  color: #09574a;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 20px;
+  white-space: nowrap;
+}
+.meet-controls {
+  justify-content: flex-end;
+}
+.meet-timer {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  color: #ae3837;
+  min-width: 52px;
+  text-align: center;
+}
+.meet-meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.meet-meter {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.meet-meter-track {
+  height: 8px;
+  border-radius: 99px;
+  background: #edf1ef;
+  overflow: hidden;
+}
+.meet-meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.08s linear;
+}
+.meet-meter-fill.other {
+  background: #2f7ea1;
+}
+.meet-note {
+  font-size: 13px;
+  color: var(--muted);
+}
+.meet-entry {
+  padding: 18px 20px;
+  display: grid;
+  gap: 12px;
+}
+.meet-title-input {
+  border: 0;
+  background: transparent;
+  font-size: 17px;
+  font-weight: 640;
+  padding: 0;
+  margin-bottom: 4px;
+  width: 100%;
+}
+.meet-section h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #0d5b50;
+}
+.meet-section p,
+.meet-section li {
+  font-size: 14px;
+  line-height: 1.5;
+}
+.meet-section ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+.meet-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.meet-tag {
+  background: #edf5f2;
+  color: #0d5b50;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 3px 10px;
+  border-radius: 99px;
+}
+.meet-transcript summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.meet-turns {
+  margin-top: 10px;
+  display: grid;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  background: #f6faf8;
+  border-radius: 10px;
+}
+.meet-turn {
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 0;
+}
+.meet-ts {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  margin-right: 6px;
+  font-size: 12px;
+}
+.meet-you {
+  color: var(--accent);
+}
+.meet-other {
+  color: #2f7ea1;
+}
 @container (max-width: 660px) {
   .lib-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));

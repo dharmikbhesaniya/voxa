@@ -1,4 +1,4 @@
-import { formatText, resolveStyle, transformText, commands } from './intelligence.mjs';
+import { formatText, resolveStyle, resolveCategory, transformText, commands } from './intelligence.mjs';
 
 export const defaults = {
   model: 'base',
@@ -19,6 +19,8 @@ export const defaults = {
   macPasteDelay: 350,
   macTriggerSubmit: true,
   macTriggerKeywords: 'enter, press enter, send',
+  autoParagraphs: true,
+  whisperMode: false,
   soundCues: true,
   append: true,
   voiceCommands: true,
@@ -43,7 +45,9 @@ export const styles = {
   auto: 'Automatic',
   natural: 'Natural',
   casual: 'Casual',
+  very_casual: 'Very casual',
   formal: 'Formal',
+  excited: 'Excited!',
   email: 'Email',
   notes: 'Notes',
   code: 'Code',
@@ -53,7 +57,7 @@ export const styles = {
 
 export function initialData(saved = {}) {
   const data = { settings: { ...defaults, profiles: {}, ...saved.settings } };
-  for (const key of ['dictionary', 'snippets', 'notes', 'history', 'stats']) {
+  for (const key of ['dictionary', 'snippets', 'notes', 'history', 'stats', 'meetings']) {
     data[key] = Array.isArray(saved[key]) ? saved[key] : [];
   }
   return data;
@@ -80,18 +84,29 @@ export function speechOptions(data, context, command = false, app = '') {
     model,
     language,
     translate: !command && model !== 'turbo' && translate,
+    whisperMode: data.settings.whisperMode === true,
     prompt:
       command || style === 'verbatim'
         ? ''
         : [context, ...data.dictionary.map((t) => t.to)].filter(Boolean).join(', ').slice(0, 1024),
   };
 }
-export function transcript(raw, data, app, context) {
+export function transcript(raw, data, app, context, extra = {}) {
   const { settings, dictionary, snippets } = data;
   const style = settings.style === 'auto' ? resolveStyle(app, settings.profiles) : settings.style;
-  const config = { ...settings, style, context, dictionary, snippets };
+  const category = resolveCategory(app);
+  const config = {
+    ...settings,
+    style,
+    context,
+    dictionary,
+    snippets,
+    autoParagraphs: settings.autoParagraphs !== false,
+    ...(extra.segments ? { segments: extra.segments } : {}),
+    ...(extra.targetRole ? { targetRole: extra.targetRole } : {}),
+  };
   if (config.translate) config.language = 'en';
-  return { style, text: formatText(raw, config) };
+  return { style, category, text: formatText(raw, config) };
 }
 // Short local commands are deterministic. Free-form instructions require
 // a user-selected, local model and a separate, explicit command gesture.

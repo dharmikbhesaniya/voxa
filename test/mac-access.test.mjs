@@ -342,6 +342,50 @@ test(
     for (const name of ['Fn', 'FnOption', 'RightOption', 'VolumeUp', 'VolumeDown']) {
       assert.ok(['up', 'down', 'blocked'].includes(bridge.keyState(name)));
     }
+    assert.equal(typeof bridge.captureAny, 'function');
+    assert.equal(typeof bridge.canPasteTarget, 'function');
+    assert.equal(typeof bridge.postPaste, 'function');
+    assert.equal(typeof bridge.postEnter, 'function');
+    assert.equal(typeof bridge.savePasteboard, 'function');
+    assert.equal(typeof bridge.writeTransientText, 'function');
+    assert.equal(typeof bridge.restorePasteboard, 'function');
     bridge.close();
   },
 );
+
+test('captureAny accepts Chromium editable roles, rejects buttons/password/terminals, and canPasteTarget verifies live state', async () => {
+  const { state, bridge, clean } = fixture();
+  state.role = 'AXGroup';
+  state.direct = false;
+  state.writable = false;
+  state.path = '/Applications/Antigravity IDE.app/Contents/MacOS/Electron';
+
+  // Strict capture rejects AXGroup without writable AXSelectedText
+  assert.equal(bridge.capture(), null);
+  // captureAny accepts AXGroup in Antigravity IDE
+  const target = bridge.captureAny();
+  assert.ok(target);
+  assert.equal(target.app, 'Antigravity IDE');
+  assert.equal(target.pasteOnly, true);
+  assert.equal(bridge.canPasteTarget(target), true);
+
+  // Changing focus to a password field fails closed
+  state.subrole = 'AXSecureTextField';
+  assert.equal(bridge.canPasteTarget(target), false);
+  assert.equal(bridge.captureAny(), null);
+
+  // Non-input controls are rejected by captureAny
+  state.subrole = undefined;
+  state.role = 'AXButton';
+  assert.equal(bridge.captureAny(), null);
+
+  // Terminals remain blocked
+  state.role = 'AXTextArea';
+  state.path = '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal';
+  assert.equal(bridge.captureAny(), null);
+
+  // Release drops reference cleanly
+  bridge.release(target);
+  assert.equal(bridge.canPasteTarget(target), false);
+  clean();
+});

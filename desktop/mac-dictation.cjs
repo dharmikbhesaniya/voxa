@@ -1,6 +1,11 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const { CHROMIUM_APP_RE } = require('./mac-access.cjs');
+const DEBUG = process.env.VOXA_DEBUG === '1';
+const logInsert = (...args) => {
+  if (DEBUG) console.log('[voxa-insert]', ...args);
+};
 
 const HOLD_MS = {
   Fn: 260,
@@ -46,9 +51,6 @@ function sameCustom(a, b) {
     MOD_IDS.every((id) => a.modifiers[id] === b.modifiers[id])
   );
 }
-
-const CHROMIUM_APPS =
-  /^(?:electron|antigravity|visual studio code|code|cursor|google chrome|arc|brave browser|microsoft edge|slack|discord|notion|obsidian|figma|linear)/i;
 
 // Only a physical hold or double-tap can issue a single-use insertion token.
 // The renderer never gets an AX handle and cannot choose a process or synthesize shortcuts.
@@ -143,7 +145,13 @@ function createMacDictation({
     shortcut({
       type: 'fn-down',
       mode: nextMode,
-      target: { id: token || '', app: target?.app || '' },
+      target: {
+        id: token || '',
+        app: target?.app || '',
+        bundleId: target?.bundleId || '',
+        domain: target?.domain || '',
+        roleName: target?.roleName || '',
+      },
     });
   }
   function poll() {
@@ -271,7 +279,7 @@ function createMacDictation({
       if (!hasText && pressEnter) {
         if (native.canPasteTarget?.(target) === true && native.postEnter) {
           const ok = (await native.postEnter(target)) === true;
-          console.log('[voxa-insert] enter-only:', target.app, 'ok:', ok);
+          logInsert('enter-only:', target.app, 'ok:', ok);
           return ok;
         }
         return false;
@@ -281,10 +289,10 @@ function createMacDictation({
         if (!pressEnter || !native.postEnter) return;
         await new Promise((r) => setTimeout(r, 90));
         const ok = (await native.postEnter(target)) === true;
-        console.log('[voxa-insert] postEnter:', target.app, 'ok:', ok);
+        logInsert('postEnter:', target.app, 'ok:', ok);
       };
 
-      const chromium = CHROMIUM_APPS.test(target.app || '');
+      const chromium = CHROMIUM_APP_RE.test(target.app || '');
       if (pasteMode === 'direct') {
         if (target.pasteOnly) return false;
         const ok = native.insert(target, text) === true;
@@ -292,23 +300,47 @@ function createMacDictation({
         return ok;
       }
       if (pasteMode === 'smart' && !target.pasteOnly && !chromium && native.insert(target, text) === true) {
-        console.log('[voxa-insert] direct AX ok:', target.app);
+        logInsert('direct AX ok:', target.app);
         await sendEnter();
         return true;
       }
       if (pasteFn && native.canPasteTarget?.(target) === true) {
         const ok = (await pasteFn(target, () => native.postPaste(target), sendEnter)) === true;
-        console.log('[voxa-insert] paste fallback:', target.app, 'ok:', ok);
+        logInsert('paste fallback:', target.app, 'ok:', ok);
         return ok;
       }
-      console.log('[voxa-insert] cannot paste target:', target.app, 'axFallback:', !!target.axFallback);
+      logInsert('cannot paste target:', target.app, 'axFallback:', !!target.axFallback);
       return false;
     } catch (err) {
-      console.log('[voxa-insert] error:', err?.message || err);
+      logInsert('error:', err?.message || err);
       return false;
     } finally {
       finish();
     }
+  }
+  function savePasteboard() {
+    return native?.savePasteboard?.() || null;
+  }
+  function writeTransientText(text) {
+    return native?.writeTransientText?.(text) ?? null;
+  }
+  function restorePasteboard(snapshot, expectedChangeCount) {
+    return native?.restorePasteboard?.(snapshot, expectedChangeCount) ?? false;
+  }
+  function captureFrontmost() {
+    native ??= access();
+    return native.capture?.() || native.captureAny?.() || null;
+  }
+  function postPasteTarget(targetRef) {
+    if (!targetRef || !native) return false;
+    return native.postPaste?.(targetRef) ?? false;
+  }
+  function releaseTarget(targetRef) {
+    if (targetRef && native) native.release?.(targetRef);
+  }
+  function detectMeeting() {
+    native ??= access();
+    return native.detectMeeting?.() || null;
   }
   function modifiers() {
     native ??= access();
@@ -319,7 +351,21 @@ function createMacDictation({
     if (paused) stop();
     else refresh();
   }
-  return { enable, finish, insert, insertWithFallback, modifiers, pause };
+  return {
+    enable,
+    finish,
+    insert,
+    insertWithFallback,
+    savePasteboard,
+    writeTransientText,
+    restorePasteboard,
+    captureFrontmost,
+    postPasteTarget,
+    releaseTarget,
+    detectMeeting,
+    modifiers,
+    pause,
+  };
 }
 
 module.exports = { createMacDictation };

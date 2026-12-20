@@ -77,6 +77,41 @@ function chart(stats) {
   function day(offset) {
     return new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset);
   }
+  const dayKey = (d) => d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+  const dailyMap = new Map();
+  let lifetimeWords = 0;
+  let lifetimeSeconds = 0;
+  for (const row of stats) {
+    const dt = new Date(row.time);
+    const key = dayKey(dt);
+    dailyMap.set(key, (dailyMap.get(key) || 0) + row.words);
+    lifetimeWords += row.words;
+    lifetimeSeconds += row.seconds;
+  }
+  // Calculate daily streak and longest streak from stats timestamps.
+  let currentStreak = 0;
+  for (let i = 0; i <= 3650; i++) {
+    const k = dayKey(day(-i));
+    if (dailyMap.get(k) > 0) currentStreak++;
+    else if (i > 0) break;
+  }
+  const activeDates = [...dailyMap.keys()]
+    .filter((k) => dailyMap.get(k) > 0)
+    .map((k) => {
+      const [y, m, d] = k.split('-').map(Number);
+      return Date.UTC(y, m - 1, d);
+    })
+    .sort((a, b) => a - b);
+  let longestStreak = 0,
+    run = 0;
+  for (let i = 0; i < activeDates.length; i++) {
+    run = i > 0 && activeDates[i] - activeDates[i - 1] === 86400000 ? run + 1 : 1;
+    if (run > longestStreak) longestStreak = run;
+  }
+  // Estimated time saved vs 40 WPM baseline typing speed.
+  const estTypingSeconds = (lifetimeWords / 40) * 60;
+  const savedMinutes = Math.max(0, Math.round((estTypingSeconds - lifetimeSeconds) / 60));
+
   const week = Array.from({ length: 7 }, (_, i) => ({
     start: day(i - 6),
     end: day(i - 5),
@@ -96,7 +131,7 @@ function chart(stats) {
   const seconds = sum('seconds');
   const metrics = el('div', 'lib-metrics');
   for (const [name, value] of [
-    ['Words', format(words)],
+    ['Words (7 days)', format(words)],
     ['Dictations', format(sum('count'))],
     ['Speaking time', seconds >= 60 ? Math.round(seconds / 60) + ' min' : Math.round(seconds) + ' sec'],
     ['Words / minute', seconds ? format(Math.round((words * 60) / seconds)) : '—'],
@@ -104,6 +139,17 @@ function chart(stats) {
     const metric = el('div', 'card lib-metric');
     metric.append(el('span', '', name), el('strong', '', value));
     metrics.append(metric);
+  }
+  const lifetime = el('div', 'lib-metrics lib-metrics-sub');
+  for (const [name, value] of [
+    ['Lifetime words', format(lifetimeWords)],
+    ['Est. time saved', savedMinutes >= 60 ? (savedMinutes / 60).toFixed(1) + ' hr' : savedMinutes + ' min'],
+    ['Current streak', currentStreak + (currentStreak === 1 ? ' day' : ' days')],
+    ['Longest streak', longestStreak + (longestStreak === 1 ? ' day' : ' days')],
+  ]) {
+    const metric = el('div', 'card lib-metric');
+    metric.append(el('span', '', name), el('strong', '', value));
+    lifetime.append(metric);
   }
   const plot = el('div', 'card lib-plot');
   plot.append(el('h3', '', 'Daily words'));
@@ -126,7 +172,22 @@ function chart(stats) {
     bars.append(bar);
   }
   plot.append(bars);
-  section.append(el('h3', '', 'Last seven days'), metrics, plot);
+
+  // 28-day activity heatmap (local-only word volume bands, no transcript text).
+  const heatmapCard = el('div', 'card lib-plot lib-heatmap-card');
+  heatmapCard.append(el('h3', '', 'Last 28 days'));
+  const grid = el('div', 'lib-heatmap');
+  for (let i = 27; i >= 0; i--) {
+    const d = day(-i);
+    const count = dailyMap.get(dayKey(d)) || 0;
+    const cell = el('span', 'lib-heat-cell');
+    const level = count === 0 ? 0 : count < 100 ? 1 : count < 300 ? 2 : count < 600 ? 3 : 4;
+    cell.dataset.level = String(level);
+    cell.title = d.toLocaleDateString() + ' · ' + format(count) + ' words';
+    grid.append(cell);
+  }
+  heatmapCard.append(grid);
+  section.append(el('h3', '', 'Last seven days'), metrics, el('h3', '', 'Lifetime insights'), lifetime, plot, heatmapCard);
   return section;
 }
 
@@ -397,6 +458,11 @@ export function renderLibrary(page, container, api) {
       part.dir = 'auto';
     const actions = el('div', 'lib-actions');
     if (!pair) {
+      if (page === 'history' && item.aiEdited && item.rawText) {
+        actions.append(
+          button('Open raw (Undo AI edit)', () => api.open(item.rawText), 'undo-2', 'only'),
+        );
+      }
       actions.append(
         button('Open in editor', () => api.open(item.text), 'square-pen', 'only'),
         button('Export entry', () => exportFile(item.text, 'txt'), 'download', 'only'),

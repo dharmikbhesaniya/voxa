@@ -3,6 +3,7 @@ import { icon } from './icons.mjs';
 export const $ = (id) => document.getElementById(id);
 export const labels = {
   home: ['Dictation', 'audio-lines'],
+  meetings: ['Meetings', 'mic'],
   history: ['History', 'history'],
   notes: ['Notes', 'notebook-pen'],
   dictionary: ['Dictionary', 'book-open'],
@@ -85,6 +86,10 @@ export function ask(message) {
   return dialog('Confirm change', [para(message)], 'Continue');
 }
 let cueContext;
+window.addEventListener?.('beforeunload', () => {
+  cueContext?.close().catch(() => {});
+  cueContext = undefined;
+});
 export function playCue(kind) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;

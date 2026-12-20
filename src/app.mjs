@@ -15,6 +15,7 @@ import {
 } from './session.mjs';
 import { languages } from './languages.mjs';
 import { renderLibrary } from './library.mjs';
+import { renderMeetings } from './meetings.mjs';
 import { renderSettings } from './settings.mjs';
 import { icon } from './icons.mjs';
 import { installDropdowns } from './dropdown.mjs';
@@ -33,10 +34,55 @@ let system,
   context = '',
   ready = false,
   operation = null;
-let previous,
+let undoStack = [],
+  lastFailedAudio = null,
   baseline = '',
   debounce,
   tick;
+function clearFailedAudio() {
+  if (lastFailedAudio) {
+    lastFailedAudio.fill(0);
+    lastFailedAudio = null;
+  }
+  const node = $('retry');
+  if (node) {
+    node.hidden = true;
+    node.replaceChildren();
+  }
+}
+function offerRetry(samples) {
+  clearFailedAudio();
+  lastFailedAudio = samples.slice();
+  const node = $('retry');
+  if (!node) return;
+  node.replaceChildren();
+  const msg = document.createElement('span');
+  msg.textContent = 'Last recording could not be transcribed. Kept in memory only.';
+  const actions = document.createElement('div');
+  actions.className = 'flex';
+  const retryBtn = document.createElement('button');
+  retryBtn.className = 'btn';
+  retryBtn.textContent = 'Retry';
+  retryBtn.onclick = async () => {
+    if (!lastFailedAudio || operation) return;
+    const copy = lastFailedAudio.slice();
+    clearFailedAudio();
+    const job = task('process', 'Retrying transcription', 'Press Esc to cancel', 'button');
+    try {
+      await processAudio(job, copy);
+    } catch (error) {
+      problem(job, error);
+    }
+  };
+  const discardBtn = document.createElement('button');
+  discardBtn.className = 'btn flat';
+  discardBtn.textContent = 'Discard';
+  discardBtn.onclick = clearFailedAudio;
+  actions.append(retryBtn, discardBtn);
+  node.append(msg, actions);
+  node.hidden = false;
+}
+window.addEventListener('beforeunload', clearFailedAudio);
 const isWindows = () => system.platform === 'win32';
 const isMac = () => system.platform === 'darwin';
 const macLabel = () => keyLabel(cfg.macKey, cfg.macCustomShortcut);
@@ -65,9 +111,9 @@ const macHints = {
 };
 const macInsertHint = () => {
   if (!cfg.macFn)
-    return 'Enable to type directly into other apps without using the clipboard. Leave off to keep text in Voxa.';
+    return 'Enable to insert dictated text directly into other apps. Leave off to keep text in Voxa.';
   if (system.macStatus === 'ready')
-    return 'Active. Text inserts into the original field without using the clipboard.';
+    return 'Active. Uses direct Accessibility in native apps and transient Cmd + V paste with clipboard restore in Electron/web apps.';
   return macHints[system.macStatus] || macHints.off;
 };
 function updateMacStatus(status) {
@@ -203,6 +249,12 @@ function go(next) {
     });
     refreshLogin = mounted.refreshLogin;
     cleanupSettings = mounted.cleanup;
+  } else if (page === 'meetings') {
+    cleanupSettings = renderMeetings($('view'), {
+      ...api,
+      bridge,
+      ready: () => ready,
+    });
   } else if (page === 'home') {
     if (!operation) idleUI();
     draw();
@@ -219,7 +271,7 @@ function updateButtons() {
   $('words').textContent = count(editor.value).toLocaleString() + ' words';
   for (const id of ['edit', 'note', 'copy', 'download']) $(id).disabled = !!operation || empty;
   $('clear').disabled = !!operation || !editor.value;
-  $('undo').disabled = !!operation || previous === undefined;
+  $('undo').disabled = !!operation || !undoStack.length;
   for (const id of [
     'style',
     'language',
@@ -397,6 +449,7 @@ async function startCapture(source, target) {
     signal.throwIfAborted();
     const recorder = await record({
       deviceId: cfg.deviceId,
+      whisperMode: cfg.whisperMode === true,
       signal,
       onLevel: draw,
       onLimit: () => finish(),
@@ -410,11 +463,17 @@ async function startCapture(source, target) {
     if (cfg.soundCues !== false) playCue('start');
     bridge.indicate(source === 'fn-locked' ? 'locked' : 'listening');
     const started = performance.now();
+    let warnedOneMin = false;
     setTalk('square', 'Stop recording');
     $('talk').classList.add('recording');
     $('state').textContent = source === 'command' ? 'Speak an editing command' : 'Listening…';
     const clock = () => {
       const elapsed = Math.floor((performance.now() - started) / 1000);
+      if (!warnedOneMin && elapsed >= 1140) {
+        warnedOneMin = true;
+        toast('1 minute remaining in this recording session.');
+        if (cfg.soundCues !== false) playCue('stop');
+      }
       const action =
         source === 'fn' || source === 'volume'
           ? 'Release ' + (source === 'fn' ? macLabel() : keyLabel(cfg.key)) + ' to finish'
@@ -471,18 +530,46 @@ async function processAudio(job, samples) {
   const signal = job.controller.signal;
   const duration = samples.length / 16000;
   const command = job.source === 'command';
+  const backup = command ? null : samples.slice();
+  const appInfo = job.target?.app
+    ? {
+        app: job.target.app,
+        bundleId: job.target.bundleId || '',
+        domain: job.target.domain || '',
+      }
+    : '';
   let raw;
+  let speechSegments = null;
   try {
     signal.throwIfAborted();
-    raw = await bridge.transcribe(samples, speechOptions(data, context, command, job.target?.app));
+    const res = await bridge.transcribe(samples, {
+      ...speechOptions(data, context, command, appInfo),
+      includeSegments: !command && cfg.autoParagraphs !== false,
+    });
+    if (res && typeof res === 'object' && typeof res.text === 'string') {
+      raw = res.text;
+      speechSegments = Array.isArray(res.segments) ? res.segments : null;
+    } else {
+      raw = res;
+    }
+  } catch (err) {
+    if (backup && !signal.aborted) offerRetry(backup);
+    throw err;
   } finally {
     samples.fill(0);
+    if (backup) backup.fill(0);
   }
+  clearFailedAudio();
   signal.throwIfAborted();
   if (!raw?.trim()) throw new Error('No speech detected. Try speaking closer to the microphone.');
   let { text, style } = command
     ? { text: job.selected, style: 'command' }
-    : transcript(raw, data, job.target?.app, context);
+    : transcript(raw, data, appInfo, context, {
+        segments: speechSegments,
+        targetRole: job.target?.roleName || '',
+      });
+  const preAiText = text;
+  let aiEdited = false;
   let caution = '';
   if (
     !command &&
@@ -495,10 +582,18 @@ async function processAudio(job, samples) {
   if (command) {
     $('state').textContent = 'Applying your command';
     text = await editSelection(text, raw, cfg, context, bridge.rewrite);
+    aiEdited = text !== preAiText;
   } else if (style !== 'verbatim' && cfg.autoRewrite && cfg.writer && cfg.custom.trim()) {
     $('state').textContent = 'Rewriting locally';
     try {
-      text = await bridge.rewrite({ model: cfg.writer, instruction: cfg.custom, text, context });
+      const rewritten = await bridge.rewrite({
+        model: cfg.writer,
+        instruction: cfg.custom,
+        text,
+        context,
+      });
+      aiEdited = rewritten !== preAiText;
+      text = rewritten;
     } catch (error) {
       caution = 'Showing basic formatting. ' + explain(error);
     }
@@ -515,12 +610,27 @@ async function processAudio(job, samples) {
   if (text) {
     const separator = editor.value.endsWith('\n') || text.startsWith('\n') ? '' : '\n';
     const result = !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
-    if (result.length > editor.maxLength)
-      throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
-    commit(result);
+    if (result.length > editor.maxLength) {
+      if (!(fn && cfg.macFn && job.target?.id)) {
+        throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
+      }
+      // Still insert into the external target even when the local scratchpad is full.
+      caution = caution || 'Inserted externally. Clear the Voxa scratchpad to keep appending.';
+    } else {
+      commit(result);
+    }
   }
   const time = Date.now();
-  if (text && cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
+  if (text) bridge.setLastTranscript?.(text);
+  if (text && cfg.history !== 'off') {
+    data.history.unshift({
+      time,
+      text,
+      seconds: duration,
+      style,
+      ...(aiEdited ? { aiEdited: true, rawText: preAiText } : {}),
+    });
+  }
   if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
   const outside =
     job.source === 'key' || job.source === 'volume' || command || job.source === 'toggle' || fn;
@@ -529,7 +639,11 @@ async function processAudio(job, samples) {
     pasted = await bridge.insertMac(job.target.id, text, { pressEnter });
   } else if (!fn && outside && cfg.paste && job.target?.id && !caution) {
     // No automatic Enter. Multiline content can execute in terminals even without Enter.
-    if (!/^(?:pwsh|powershell|cmd|windowsterminal|mintty|conhost|wezterm-gui)$/i.test(job.target.app)) {
+    if (
+      !/^(?:pwsh|powershell|cmd|windowsterminal|mintty|conhost|wezterm-gui|alacritty|openconsole|wsl|putty|ssh)$/i.test(
+        job.target.app,
+      )
+    ) {
       pasted = await bridge.paste(job.target.id, text);
     }
   }
@@ -593,7 +707,10 @@ function onShortcut(type) {
   if (type === 'command' && !operation) startCapture('command');
 }
 function commit(value) {
-  previous = editor.value;
+  if (editor.value !== value) {
+    undoStack.push(editor.value);
+    if (undoStack.length > 25) undoStack.shift();
+  }
   editor.value = value;
   baseline = value;
   editor.scrollTop = editor.scrollHeight;
@@ -767,7 +884,7 @@ async function help() {
       ...(isMac()
         ? [
             para(
-              'Enable Dictate in other apps in Settings to type directly into a supported text field without using the clipboard. Leave the cursor in place until the text appears.',
+              'Enable Dictate in other apps in Settings to insert directly into active text fields (direct Accessibility for native apps, safe transient Cmd + V with clipboard restore for Electron and web apps). End speech with a trigger keyword like “enter” to submit automatically.',
             ),
           ]
         : []),
@@ -844,7 +961,12 @@ function wire() {
     debounce = setTimeout(learn, 650);
   };
   $('undo').onclick = () => {
-    if (previous !== undefined) commit(previous);
+    if (!undoStack.length) return;
+    editor.value = undoStack.pop();
+    baseline = editor.value;
+    editor.scrollTop = editor.scrollHeight;
+    $('learn').hidden = true;
+    updateButtons();
   };
   $('clear').onclick = () => commit('');
   $('copy').onclick = async () => {

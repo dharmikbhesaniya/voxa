@@ -149,6 +149,12 @@ export function renderSettings(container, api) {
       : 'Output English text regardless of the language spoken.';
   }
   updateTranslation();
+  preference(
+    speech,
+    'whisperMode',
+    'Whisper mode',
+    'Boosts quiet close-mic audio and lowers voice detection thresholds for soft speech.',
+  );
 
   const micOptions = { '': 'System default' };
   if (settings.deviceId) micOptions[settings.deviceId] = 'Saved microphone';
@@ -676,6 +682,11 @@ export function renderSettings(container, api) {
     ['corrections', 'Spoken corrections', 'Use the revised value when you correct yourself.'],
     ['lists', 'Smart lists', 'Format spoken sequences as lists.'],
     ['voiceCommands', 'Spoken formatting', 'Recognize phrases like “new line” and “new paragraph”.'],
+    [
+      'autoParagraphs',
+      'Smart paragraphs',
+      'Automatically break long speech, pauses (2+ sec), and topic shifts into clean paragraphs.',
+    ],
     ['punctuation', 'Automatic punctuation', 'Adjust capitalization and sentence endings.'],
   ])
     preference(writing, prop, label, description);
