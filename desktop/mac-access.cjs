@@ -19,6 +19,7 @@ const FKEY_CODES = new Set([
 const KEY_CODES = { RightOption: 0x3d, VolumeUp: 0x48, VolumeDown: 0x49 };
 const CMD_FLAG = 1 << 20;
 const KEY_V = 0x09; // kVK_ANSI_V
+const KEY_RETURN = 0x24; // kVK_Return
 const PASTE_ROLES = [
   'AXTextField',
   'AXTextArea',
@@ -447,6 +448,29 @@ function createMacAccess(koffi = require('koffi')) {
     }
   }
 
+  async function postEnter(target) {
+    const emit = getPostGlobal();
+    if (!emit || !canPasteTarget(target)) return false;
+    const makeSrc = getSourceCreate();
+    const src = makeSrc ? makeSrc(0) : null;
+    let down, up;
+    try {
+      down = key(src, KEY_RETURN, true);
+      up = key(src, KEY_RETURN, false);
+      if (!down || !up) return false;
+      clearFlags(down, 0);
+      clearFlags(up, 0);
+      emit(1, down); // kCGAnnotatedSessionEventTap
+      await new Promise((r) => setTimeout(r, 18));
+      emit(1, up);
+      return true;
+    } finally {
+      if (down) drop(down);
+      if (up) drop(up);
+      if (src) drop(src);
+    }
+  }
+
   // Some editors expose writable AXValue but no writable AXSelectedText.
   // Never replace the entire value. Post bounded Unicode events to that PID
   // only, without Return, Tab, a clipboard shortcut or a global event.
@@ -518,7 +542,18 @@ function createMacAccess(koffi = require('koffi')) {
     system = null;
   }
 
-  return { keyState, readModifiers, capture, captureAny, canPasteTarget, postPaste, insert, release, close };
+  return {
+    keyState,
+    readModifiers,
+    capture,
+    captureAny,
+    canPasteTarget,
+    postPaste,
+    postEnter,
+    insert,
+    release,
+    close,
+  };
 }
 
 module.exports = { createMacAccess, normalizeCustom };

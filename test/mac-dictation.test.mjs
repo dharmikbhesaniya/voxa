@@ -247,6 +247,10 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
         pasted.push(t.app);
         return true;
       },
+      postEnter: (t) => {
+        pasted.push(t.app + ':ENTER');
+        return true;
+      },
       insert: () => {
         writes++;
         return true;
@@ -301,6 +305,40 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
   );
   assert.equal(released, 3);
   assert.deepEqual(pasted, ['Antigravity IDE']);
+
+  // 4. Paste + Enter and Enter-only trigger
+  canPaste = true;
+  captured = { app: 'Antigravity IDE' };
+  poll(true, 50);
+  poll(true, 260);
+  poll(false, 50);
+  const id4 = events.at(-2).target.id;
+  assert.equal(
+    await d.insertWithFallback(
+      id4,
+      'Send this',
+      async (_t, post, sendEnter) => {
+        const ok = await post();
+        if (ok && sendEnter) await sendEnter();
+        return ok;
+      },
+      { pressEnter: true },
+    ),
+    true,
+  );
+  assert.deepEqual(pasted.slice(-2), ['Antigravity IDE', 'Antigravity IDE:ENTER']);
+
+  poll(true, 50);
+  poll(true, 260);
+  poll(false, 50);
+  const id5 = events.at(-2).target.id;
+  assert.equal(
+    await d.insertWithFallback(id5, '', async () => {
+      throw new Error('should not touch clipboard for enter-only');
+    }, { pressEnter: true }),
+    true,
+  );
+  assert.equal(pasted.at(-1), 'Antigravity IDE:ENTER');
 });
 
 test('only the issued one-use token can insert after Fn release', () => {

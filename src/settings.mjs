@@ -541,6 +541,55 @@ export function renderSettings(container, api) {
       pasteMode.input.value = settings.macPasteMode || 'smart';
     }
     syncPasteControls();
+
+    const triggerSubmit = preference(
+      shortcuts,
+      'macTriggerSubmit',
+      'Auto-press Enter keyword',
+      'Say a trigger keyword at the end of dictation (e.g., “hello world enter”) to remove the keyword and press Return after pasting.',
+      null,
+      async (value, prior) => {
+        settings.macTriggerSubmit = value;
+        if (!(await api.save())) settings.macTriggerSubmit = prior;
+        syncTriggerKeywords();
+      },
+    );
+    const triggerInput = element('input');
+    triggerInput.type = 'text';
+    triggerInput.id = 'setting-macTriggerKeywords';
+    triggerInput.maxLength = 300;
+    triggerInput.placeholder = 'enter, press enter, send';
+    triggerInput.value = settings.macTriggerKeywords ?? 'enter, press enter, send';
+    const triggerRow = row(
+      shortcuts,
+      'Trigger keywords',
+      'Comma-separated phrases matched only at the end of your speech.',
+      triggerInput,
+    );
+    triggerInput.setAttribute('aria-label', 'Trigger keywords');
+    triggerInput.onchange = async () => {
+      const prev = settings.macTriggerKeywords;
+      settings.macTriggerKeywords = triggerInput.value.trim();
+      let saved = false;
+      try {
+        saved = await api.save();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        if (!saved) {
+          settings.macTriggerKeywords = prev;
+          triggerInput.value = prev;
+        }
+      }
+    };
+    function syncTriggerKeywords() {
+      triggerSubmit.input.checked = settings.macTriggerSubmit !== false;
+      triggerInput.disabled = !triggerSubmit.input.checked;
+      triggerRow.hint.textContent = triggerInput.disabled
+        ? 'Enable Auto-press Enter keyword above to use voice submit triggers.'
+        : 'Comma-separated end-of-speech commands (e.g. enter, press enter, send). Skips natural verb/negated phrases like “want to send” or “do not enter” unless paused with punctuation.';
+    }
+    syncTriggerKeywords();
   }
   preference(
     shortcuts,

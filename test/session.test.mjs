@@ -9,6 +9,8 @@ import {
   directCommand,
   editSelection,
   correction,
+  parseTriggerKeywords,
+  extractTriggerEnter,
 } from '../src/session.mjs';
 
 test('new sessions opt out of retention, third-party processing and external input', () => {
@@ -211,4 +213,90 @@ test('automatic Verbatim app profiles skip hints like manual Verbatim', () => {
   data.settings.profiles.outlook = 'verbatim';
   assert.equal(speechOptions(data, 'name', false, 'Outlook.exe').prompt, '');
   assert.deepEqual(initialData().settings.profiles, {});
+});
+
+test('trigger keywords match only at end, respect negation, and handle enter-only and press-enter', () => {
+  assert.deepEqual(parseTriggerKeywords('enter, Press Enter, send, enter'), [
+    'press enter',
+    'enter',
+    'send',
+  ]);
+  const on = { macTriggerSubmit: true, macTriggerKeywords: 'enter, press enter, send' };
+  const off = { macTriggerSubmit: false, macTriggerKeywords: 'enter, press enter, send' };
+
+  assert.deepEqual(extractTriggerEnter('hello world enter', 'Hello world enter.', on), {
+    text: 'Hello world',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('hello world send', 'Hello world, send!', on), {
+    text: 'Hello world',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('hello world press enter', 'Hello world.\n', on), {
+    text: 'Hello world.',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('enter', 'Enter.', on), {
+    text: '',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('enter the room', 'Enter the room.', on), {
+    text: 'Enter the room.',
+    pressEnter: false,
+  });
+  assert.deepEqual(extractTriggerEnter('meet at the center', 'Meet at the center.', on), {
+    text: 'Meet at the center.',
+    pressEnter: false,
+  });
+  assert.deepEqual(extractTriggerEnter("don't send", "Don't send.", on), {
+    text: "Don't send.",
+    pressEnter: false,
+  });
+  assert.deepEqual(extractTriggerEnter('please do not enter', 'Please do not enter.', on), {
+    text: 'Please do not enter.',
+    pressEnter: false,
+  });
+  assert.deepEqual(
+    extractTriggerEnter(
+      'I am just checking the key was I added as a feature is working or not enter.',
+      'I am just checking the key was I added as a feature is working or not enter.',
+      on,
+    ),
+    {
+      text: 'I am just checking the key was I added as a feature is working or not',
+      pressEnter: true,
+    },
+  );
+  // Context-aware collocation guards: verb/modal/question phrases must NOT trigger without a pause
+  for (const phrase of [
+    'I want to send.',
+    'I will enter.',
+    'Can you send?',
+    'Please do not press enter.',
+    'We need to send.',
+    'Should we enter?',
+  ]) {
+    assert.deepEqual(extractTriggerEnter(phrase, phrase, on), { text: phrase, pressEnter: false });
+  }
+  // Sentence break or comma pause turns the trailing word into a command cleanly
+  assert.deepEqual(extractTriggerEnter('Is it working or not? Enter.', 'Is it working or not? Enter.', on), {
+    text: 'Is it working or not?',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('I want to send it. Send.', 'I want to send it. Send.', on), {
+    text: 'I want to send it.',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('I will check it, send.', 'I will check it, send.', on), {
+    text: 'I will check it',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('Do not. Enter.', 'Do not. Enter.', on), {
+    text: 'Do not.',
+    pressEnter: true,
+  });
+  assert.deepEqual(extractTriggerEnter('hello world enter', 'Hello world enter.', off), {
+    text: 'Hello world enter.',
+    pressEnter: false,
+  });
 });

@@ -11,6 +11,7 @@ import {
   transcript,
   correction,
   editSelection,
+  extractTriggerEnter,
 } from './session.mjs';
 import { languages } from './languages.mjs';
 import { renderLibrary } from './library.mjs';
@@ -503,21 +504,29 @@ async function processAudio(job, samples) {
     }
   }
   signal.throwIfAborted();
-  if (!text) throw new Error('Nothing left after formatting. Try Verbatim style.');
-  const separator = editor.value.endsWith('\n') || text.startsWith('\n') ? '' : '\n';
-  const result = !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
-  if (result.length > editor.maxLength)
-    throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
-  commit(result);
-  const time = Date.now();
-  if (cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
-  if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
   const fn = job.source === 'fn' || job.source === 'fn-locked';
+  let pressEnter = false;
+  if (!command && fn && cfg.macFn && cfg.macTriggerSubmit) {
+    const triggered = extractTriggerEnter(raw, text, cfg);
+    text = triggered.text;
+    pressEnter = triggered.pressEnter;
+  }
+  if (!text && !pressEnter) throw new Error('Nothing left after formatting. Try Verbatim style.');
+  if (text) {
+    const separator = editor.value.endsWith('\n') || text.startsWith('\n') ? '' : '\n';
+    const result = !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
+    if (result.length > editor.maxLength)
+      throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
+    commit(result);
+  }
+  const time = Date.now();
+  if (text && cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
+  if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
   const outside =
     job.source === 'key' || job.source === 'volume' || command || job.source === 'toggle' || fn;
   let pasted = false;
   if (fn && cfg.macFn && job.target?.id) {
-    pasted = await bridge.insertMac(job.target.id, text);
+    pasted = await bridge.insertMac(job.target.id, text, { pressEnter });
   } else if (!fn && outside && cfg.paste && job.target?.id && !caution) {
     // No automatic Enter. Multiline content can execute in terminals even without Enter.
     if (!/^(?:pwsh|powershell|cmd|windowsterminal|mintty|conhost|wezterm-gui)$/i.test(job.target.app)) {
@@ -531,7 +540,14 @@ async function processAudio(job, samples) {
   if (pasted && cfg.soundCues !== false) playCue('done');
   else if (!pasted && outside && cfg.soundCues !== false) playCue('error');
   if (caution) toast(caution);
-  else if (pasted) toast('Inserted into ' + job.target.app);
+  else if (pasted)
+    toast(
+      pressEnter
+        ? text
+          ? 'Inserted and pressed Enter in ' + job.target.app
+          : 'Pressed Enter in ' + job.target.app
+        : 'Inserted into ' + job.target.app,
+    );
   else if (fn || (outside && cfg.paste))
     toast(
       job.target?.id

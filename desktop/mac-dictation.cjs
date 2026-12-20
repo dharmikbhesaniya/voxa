@@ -254,27 +254,50 @@ function createMacDictation({
     const pasteMode = ['smart', 'paste', 'direct'].includes(options.pasteMode)
       ? options.pasteMode
       : 'smart';
+    const pressEnter = options.pressEnter === true;
+    const hasText = typeof text === 'string' && !!text.trim();
     try {
       if (
         typeof text !== 'string' ||
-        !text.trim() ||
+        (!hasText && !pressEnter) ||
         text.length > 200000 ||
         !enabled ||
         paused ||
         permission(true) !== 'ready'
       )
         return false;
+
+      // Enter-only trigger (e.g. user said just "enter"): press Return directly without touching clipboard.
+      if (!hasText && pressEnter) {
+        if (native.canPasteTarget?.(target) === true && native.postEnter) {
+          const ok = (await native.postEnter(target)) === true;
+          console.log('[voxa-insert] enter-only:', target.app, 'ok:', ok);
+          return ok;
+        }
+        return false;
+      }
+
+      const sendEnter = async () => {
+        if (!pressEnter || !native.postEnter) return;
+        await new Promise((r) => setTimeout(r, 90));
+        const ok = (await native.postEnter(target)) === true;
+        console.log('[voxa-insert] postEnter:', target.app, 'ok:', ok);
+      };
+
       const chromium = CHROMIUM_APPS.test(target.app || '');
       if (pasteMode === 'direct') {
         if (target.pasteOnly) return false;
-        return native.insert(target, text) === true;
+        const ok = native.insert(target, text) === true;
+        if (ok) await sendEnter();
+        return ok;
       }
       if (pasteMode === 'smart' && !target.pasteOnly && !chromium && native.insert(target, text) === true) {
         console.log('[voxa-insert] direct AX ok:', target.app);
+        await sendEnter();
         return true;
       }
       if (pasteFn && native.canPasteTarget?.(target) === true) {
-        const ok = (await pasteFn(target, () => native.postPaste(target))) === true;
+        const ok = (await pasteFn(target, () => native.postPaste(target), sendEnter)) === true;
         console.log('[voxa-insert] paste fallback:', target.app, 'ok:', ok);
         return ok;
       }

@@ -118,12 +118,12 @@ function serve() {
     callback(!!trusted(contents) && permission === 'media' && !details.mediaTypes?.includes('video'));
   });
 }
-function flashInsertedBadge() {
+function flashInsertedBadge(state = 'inserted') {
   if (!badge || !win || win.isFocused() || busy) return;
   clearTimeout(badgeTimer);
   const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   badge.setPosition(Math.round(d.x + (d.width - 200) / 2), d.y + d.height - 94);
-  badge.webContents.send('badge', 'inserted');
+  badge.webContents.send('badge', state);
   badge.showInactive();
   badgeTimer = setTimeout(() => {
     badgeTimer = null;
@@ -317,12 +317,13 @@ function routes() {
       systemPreferences.isTrustedAccessibilityClient(true);
   });
   handle('ignoreMac', () => macDictation?.finish());
-  handle('insertMac', async (id, text) => {
+  handle('insertMac', async (id, text, options = {}) => {
     if (!macDictation) return false;
+    const pressEnter = options?.pressEnter === true;
     const ok = await macDictation.insertWithFallback(
       id,
       text,
-      async (_target, post) => {
+      async (_target, post, sendEnter) => {
         const shouldRestore = macRestoreClipboard;
         let prevText = '';
         if (shouldRestore) {
@@ -336,7 +337,10 @@ function routes() {
         try {
           await new Promise((r) => setTimeout(r, 60));
           if ((await post()) !== true) return false;
-          if (shouldRestore) {
+          if (pressEnter && sendEnter) {
+            await sendEnter();
+            if (shouldRestore) await new Promise((r) => setTimeout(r, Math.max(80, macPasteDelay - 90)));
+          } else if (shouldRestore) {
             await new Promise((r) => setTimeout(r, macPasteDelay));
           } else {
             await new Promise((r) => setTimeout(r, 80));
@@ -360,9 +364,9 @@ function routes() {
           }
         }
       },
-      { pasteMode: macPasteMode },
+      { pasteMode: macPasteMode, pressEnter },
     );
-    if (ok) flashInsertedBadge();
+    if (ok) flashInsertedBadge(pressEnter ? 'sent' : 'inserted');
     return ok;
   });
   handle('pauseMac', (paused) => {

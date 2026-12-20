@@ -5,6 +5,7 @@ window.listenBadge((state) => {
     locked: 'Hands-free…',
     working: 'Transcribing…',
     inserted: 'Inserted ✓',
+    sent: 'Sent ↵',
   };
   document.body.dataset.state = state;
   document.getElementById('status').textContent = labels[state] || 'Listening…';

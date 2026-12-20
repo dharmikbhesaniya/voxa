@@ -622,10 +622,12 @@ body.badge[data-state='locked'] .dot {
   background: #6bf5b7;
   animation: voxa-pulse 1.1s ease-in-out infinite;
 }
-body.badge[data-state='inserted'] {
+body.badge[data-state='inserted'],
+body.badge[data-state='sent'] {
   background: #0d5c4c;
 }
-body.badge[data-state='inserted'] kbd {
+body.badge[data-state='inserted'] kbd,
+body.badge[data-state='sent'] kbd {
   display: none;
 }
 @keyframes voxa-pulse {
