@@ -46,8 +46,8 @@ jobs:
           app="$RUNNER_TEMP/Build/Build/Products/Release-iphoneos/Voxa.app"
           test -x "$app/Voxa"
           test -x "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard"
-          lipo -verify_arch arm64 "$app/Voxa"
-          lipo -verify_arch arm64 "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard"
+          lipo "$app/Voxa" -verify_arch arm64
+          lipo "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard" -verify_arch arm64
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Voxa-unsigned-iphoneos.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

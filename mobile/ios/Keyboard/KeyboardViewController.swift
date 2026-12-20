@@ -1,12 +1,18 @@
 import UIKit
 
-/// A typing keyboard with a user-triggered handoff. No audio, pasteboard or network APIs.
+/// The containing app owns the microphone. The keyboard shares only hold
+/// commands, never document identifiers, typed keys or surrounding text.
 final class KeyboardViewController: UIInputViewController {
     private let rows = UIStackView()
     private let insert = UIButton(type: .system)
     private let state = UILabel()
     private let globe = UIButton(type: .system)
     private let store = TransferStore.shared
+    private lazy var liveStore = store.map { LiveStore(folder: $0.folder) }
+    private let mic = HoldButton(frame: .zero)
+    private var visible = false
+    private var pending: Hold?
+    private var notice: (String, Date)?
     private var shift = false
     private var symbols = false
     private var more = false
@@ -17,26 +23,63 @@ final class KeyboardViewController: UIInputViewController {
     private let pine = UIColor(red: 0.055, green: 0.22, blue: 0.20, alpha: 1)
     private let mint = UIColor(red: 0.57, green: 0.95, blue: 0.79, alpha: 1)
 
+    // Never persist a live insertion target. Only the instance that started
+    // a hold may finish it, even if iOS re-creates an identical keyboard.
+    private struct Hold {
+        let session: UUID
+        let document: UUID
+        let accessibleToggle: Bool
+        let id = UUID()
+        let started = ContinuousClock().now
+        var heartbeat = ContinuousClock().now
+        var acknowledged = false
+        var released: ContinuousClock.Instant?
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         let banner = stack()
         banner.backgroundColor = pine
         banner.layer.cornerRadius = 10
         banner.isLayoutMarginsRelativeArrangement = true
-        banner.directionalLayoutMargins = .init(top: 3, leading: 12, bottom: 3, trailing: 4)
+        banner.directionalLayoutMargins = .init(top: 2, leading: 12, bottom: 2, trailing: 4)
         state.font = .systemFont(ofSize: 13, weight: .medium)
         state.textColor = .white
         state.adjustsFontSizeToFitWidth = true
         state.minimumScaleFactor = 0.78
+        state.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        state.accessibilityTraits.insert(.updatesFrequently)
         banner.addArrangedSubview(state)
         insert.setTitle("Insert", for: .normal)
         insert.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
         insert.setTitleColor(pine, for: .normal)
         insert.backgroundColor = mint
         insert.layer.cornerRadius = 7
-        insert.widthAnchor.constraint(equalToConstant: 83).isActive = true
+        let insertWidth = insert.widthAnchor.constraint(equalToConstant: 83)
+        insertWidth.priority = .defaultHigh
+        insertWidth.isActive = true
+        insert.isHidden = true
         insert.addTarget(self, action: #selector(insertTransfer), for: .touchUpInside)
         banner.addArrangedSubview(insert)
+
+        mic.layer.cornerRadius = 9
+        mic.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        mic.tintColor = pine
+        mic.setTitleColor(pine, for: .normal)
+        mic.setImage(UIImage(systemName: "mic.fill"), for: .normal)
+        mic.isHidden = true
+        mic.isExclusiveTouch = true
+        let micWidth = mic.widthAnchor.constraint(equalToConstant: 130)
+        micWidth.priority = .defaultHigh
+        micWidth.isActive = true
+        mic.addTarget(self, action: #selector(beginHold), for: .touchDown)
+        mic.addTarget(self, action: #selector(releaseHold), for: .touchUpInside)
+        mic.addTarget(self, action: #selector(abandonHold), for: [.touchDragExit, .touchUpOutside, .touchCancel])
+        mic.activate = { [weak self] in
+            guard let self else { return }
+            if self.pending == nil { self.start(accessibleToggle: true) } else { self.releaseHold() }
+        }
+        banner.addArrangedSubview(mic)
 
         rows.axis = .vertical
         rows.distribution = .fillEqually
@@ -52,7 +95,7 @@ final class KeyboardViewController: UIInputViewController {
             container.trailingAnchor.constraint(equalTo: edges.trailingAnchor, constant: -4),
             container.topAnchor.constraint(equalTo: edges.topAnchor, constant: 5),
             container.bottomAnchor.constraint(equalTo: edges.bottomAnchor, constant: -5),
-            banner.heightAnchor.constraint(equalToConstant: 40)
+            banner.heightAnchor.constraint(equalToConstant: 48)
         ])
 
         style(globe, special: true)
@@ -61,6 +104,7 @@ final class KeyboardViewController: UIInputViewController {
         width.priority = .defaultHigh
         width.isActive = true
         globe.accessibilityLabel = "Next keyboard"
+        globe.addTarget(self, action: #selector(abandonHold), for: .touchDown)
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         renderKeys()
     }
@@ -72,25 +116,55 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        visible = true
         refresh()
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
         expiry?.invalidate()
-        expiry = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        guard visible else { return }
+        let timer = Timer(timeInterval: pending == nil ? 0.8 : 0.12, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        // A normal scheduled timer can pause during touch tracking.
+        RunLoop.main.add(timer, forMode: .common)
+        expiry = timer
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        visible = false
+        cancelHold()
         expiry?.invalidate()
         expiry = nil
+        notice = nil
         ready = nil
         destination = nil
         insert.isHidden = true
+        mic.isHidden = true
         super.viewWillDisappear(animated)
     }
 
+    override func textWillChange(_ textInput: UITextInput?) {
+        cancelHold()
+        super.textWillChange(textInput)
+    }
+
     override func textDidChange(_ textInput: UITextInput?) {
+        cancelHold()
         super.textDidChange(textInput)
-        if isViewLoaded { refresh() }
+        refresh()
+    }
+
+    override func selectionWillChange(_ textInput: UITextInput?) {
+        cancelHold()
+        super.selectionWillChange(textInput)
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        cancelHold()
+        super.selectionDidChange(textInput)
+        refresh()
     }
 
     private var supported: Bool {
@@ -107,14 +181,51 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refresh() {
+        guard visible, viewIfLoaded?.window != nil else {
+            cancelHold()
+            return
+        }
+        let live = liveStore?.readState()
+        if let hold = pending {
+            guard let live, supported, hasFullAccess, live.id == hold.session,
+                  textDocumentProxy.documentIdentifier == hold.document else {
+                cancelHold()
+                return
+            }
+            update(hold, live)
+            return
+        }
         ready = nil
         destination = nil
         insert.isHidden = true
+        if let (message, deadline) = notice, deadline > Date() {
+            mic.isHidden = true
+            state.text = message
+            return
+        }
         state.text = "Voxa  •  Record in the app"
         guard supported else {
+            mic.isHidden = true
             state.text = "Voxa  •  Insertion unavailable"
             return
         }
+        if let live, hasFullAccess {
+            let seconds = max(0, Int(ceil(live.expires.timeIntervalSinceNow)))
+            if live.phase == .ready {
+                state.text = "Voxa  •  Ready  ·  \(seconds)s"
+                mic.backgroundColor = mint
+                mic.setTitle("  Hold to talk", for: .normal)
+                mic.accessibilityLabel = "Start dictation"
+                mic.accessibilityHint = "Activate again to finish and insert."
+                mic.isHidden = false
+            } else {
+                mic.isHidden = true
+                state.text = live.phase == .error ? "Check the session in Voxa" : "Voxa  •  Waiting  ·  \(seconds)s"
+            }
+            return
+        }
+        mic.isHidden = true
+        if live != nil { state.text = "Allow Full Access for live dictation" }
         guard let item = store?.read() else { return }
         guard item.id != lastAttempt && item.id != Receipt.last else {
             state.text = "Voxa  •  Already used"
@@ -128,7 +239,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func insertTransfer() {
-        guard let token = ready, supported, view.window != nil,
+        guard pending == nil, visible, let token = ready, supported, view.window != nil,
               let item = store?.read(), item.id == token,
               token != lastAttempt, token != Receipt.last,
               textDocumentProxy.documentIdentifier == destination else {
@@ -144,6 +255,131 @@ final class KeyboardViewController: UIInputViewController {
         ready = nil
         textDocumentProxy.insertText(item.text)
         refresh()
+    }
+
+    private func send(_ action: LiveAction, for hold: Hold) -> Bool {
+        guard hasFullAccess, let liveStore else { return false }
+        do {
+            try liveStore.writeCommand(LiveCommand(session: hold.session, request: hold.id,
+                                               action: action, updated: Date()))
+            return true
+        } catch { return false }
+    }
+
+    @objc private func beginHold() {
+        start(accessibleToggle: false)
+    }
+
+    private func start(accessibleToggle: Bool) {
+        guard visible, view.window != nil, pending == nil, !mic.isHidden, supported, hasFullAccess,
+              let live = liveStore?.readState(), live.phase == .ready else { return }
+        let hold = Hold(session: live.id, document: textDocumentProxy.documentIdentifier,
+                        accessibleToggle: accessibleToggle)
+        pending = hold
+        guard send(.hold, for: hold) else {
+            cancelHold("Check Full Access in Settings")
+            return
+        }
+        state.text = "Starting…"
+        mic.backgroundColor = .systemOrange
+        mic.setTitle("  Release", for: .normal)
+        mic.accessibilityLabel = "Finish dictation"
+        mic.accessibilityHint = "Insert in this field."
+        scheduleRefresh()
+    }
+
+    @objc private func releaseHold() {
+        guard var hold = pending, hold.released == nil else { return }
+        guard visible, view.window != nil, supported, hasFullAccess,
+              textDocumentProxy.documentIdentifier == hold.document,
+              let live = liveStore?.readState(), live.id == hold.session,
+              live.request == hold.id, live.phase == .listening else {
+            cancelHold("Hold until Listening appears")
+            return
+        }
+        guard send(.finish, for: hold) else {
+            cancelHold("Could not finish dictation")
+            return
+        }
+        hold.released = ContinuousClock().now
+        pending = hold
+        mic.isHidden = true
+        state.text = "Finishing…  •  Keep the cursor here"
+    }
+
+    @objc private func abandonHold() {
+        if pending?.released == nil { cancelHold() }
+    }
+
+    private func cancelHold(_ message: String = "Dictation cancelled") {
+        guard let hold = pending else { return }
+        complete(hold, .cancel, message)
+    }
+
+    private func complete(_ hold: Hold, _ action: LiveAction, _ message: String) {
+        pending = nil
+        _ = send(action, for: hold)
+        mic.isHidden = true
+        notice = (message, Date().addingTimeInterval(1.2))
+        state.text = message
+        scheduleRefresh()
+    }
+
+    private func update(_ current: Hold, _ live: LiveState) {
+        var hold = current
+        let now = ContinuousClock().now
+        let elapsed = hold.started.duration(to: now)
+        if let released = hold.released, released.duration(to: now) > .seconds(12) {
+            cancelHold("Timed out. Try again.")
+            return
+        }
+        let matching = live.request == hold.id
+        if matching && live.phase == .error {
+            complete(hold, .consumed, live.message ?? "Try dictating again")
+            return
+        }
+        if hold.released != nil {
+            guard matching else { cancelHold(); return }
+            switch live.phase {
+            case .listening, .finishing:
+                return
+            case .result:
+                guard let text = live.text, !text.isEmpty, text.utf8.count <= Transfer.byteLimit else {
+                    cancelHold("No text to insert")
+                    return
+                }
+                // Drop the in-memory capability before inserting. insertText
+                // may invoke textDidChange synchronously and has no receipt.
+                pending = nil
+                textDocumentProxy.insertText(text)
+                complete(hold, .consumed, "Voxa  •  Done")
+            default:
+                cancelHold()
+            }
+            return
+        }
+        // Stop heartbeats if UIKit loses the touch stream before touchUp.
+        guard hold.accessibleToggle || mic.isTracking else {
+            cancelHold()
+            return
+        }
+        if matching && live.phase == .listening {
+            hold.acknowledged = true
+            let seconds = max(0, Int(ceil(live.expires.timeIntervalSinceNow)))
+            state.text = "Listening  ·  \(seconds)s"
+        } else if live.phase != .ready || hold.acknowledged || elapsed > .milliseconds(2500) {
+            cancelHold("Check the session in Voxa")
+            return
+        }
+        if elapsed > .seconds(52) {
+            cancelHold("Dictation timed out")
+            return
+        }
+        if hold.heartbeat.duration(to: now) >= .milliseconds(330) {
+            guard send(.hold, for: hold) else { cancelHold(); return }
+            hold.heartbeat = now
+        }
+        pending = hold
     }
 
     private func stack() -> UIStackView {
@@ -167,7 +403,10 @@ final class KeyboardViewController: UIInputViewController {
         style(button, special: special)
         button.setTitle(title, for: .normal)
         button.addAction(UIAction { [weak self] _ in
-            if let self { action(self) }
+            if let self {
+                self.cancelHold()
+                action(self)
+            }
         }, for: .touchUpInside)
         return button
     }
@@ -227,6 +466,16 @@ final class KeyboardViewController: UIInputViewController {
             enter.widthAnchor.constraint(equalTo: row.widthAnchor, multiplier: 0.22)
         ])
         rows.addArrangedSubview(row)
+    }
+}
+
+private final class HoldButton: UIButton {
+    var activate: (() -> Void)?
+
+    override func accessibilityActivate() -> Bool {
+        guard let activate else { return false }
+        activate()
+        return true
     }
 }
 
