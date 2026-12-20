@@ -12,7 +12,8 @@ final class KeyboardSession: ObservableObject {
     @Published private(set) var state: LiveState?
     @Published private(set) var notice: String?
     private let store = TransferStore.shared.map { LiveStore(folder: $0.folder) }
-    private var audio: LiveAudio?
+    private var audio: SpeechInput?
+    private var speech: ContinuousSpeech?
     private var poll: Task<Void, Never>?
     private var seen = [UUID]()
     private var directoryEvents: DispatchSourceFileSystemObject?
@@ -22,8 +23,6 @@ final class KeyboardSession: ObservableObject {
     private var options = WritingOptions()
     private var changed = ContinuousClock().now
     private var timer = SessionTimer(.untilStopped)
-    private var earlyFinal: String?
-    private var latest = ""
 
     init() {
         // A previous process cannot still own this app's audio session.
@@ -54,11 +53,13 @@ final class KeyboardSession: ObservableObject {
         self.locale = locale
         self.options = options
         seen.removeAll()
-        let engine = LiveAudio(recognizer: recognizer)
+        let engine = SpeechInput(recognizer: recognizer, hints: Array(options.phrases.keys.sorted().prefix(80)),
+                                 punctuation: options.punctuation)
+        speech = ContinuousSpeech(driver: engine, locale: locale)
         audio = engine
         do {
             try store.clear()
-            try engine.open()
+            try engine.open(background: true)
             timer = SessionTimer(timeout)
             try establishConnection(store)
             watchCommands(in: store.folder)
@@ -122,9 +123,7 @@ final class KeyboardSession: ObservableObject {
         guard store?.endRequest(for: current.id) == nil else { stop(); return }
         paused = true
         observedLock = !UIApplication.shared.isProtectedDataAvailable
-        audio?.cancel()
-        latest = ""
-        earlyFinal = nil
+        speech?.cancel()
         seen.removeAll()
         try? store?.clear(preserveEnd: true)
         state = LiveState(id: current.id, timeout: .untilStopped, expires: nil, updated: Date(),
@@ -155,10 +154,10 @@ final class KeyboardSession: ObservableObject {
         directoryEvents = nil
         paused = false
         state = nil
+        speech?.cancel()
+        speech = nil
         audio?.close()
         audio = nil
-        latest = ""
-        earlyFinal = nil
         seen.removeAll()
         try? store?.clear()
         notice = message
@@ -184,7 +183,7 @@ final class KeyboardSession: ObservableObject {
     }
 
     private func tick() {
-        guard let current = state, let store, let audio else { return }
+        guard let current = state, let store, let audio, let speech else { return }
         let now = ContinuousClock().now
         guard audio.running, authorized else { stop(); return }
         if paused {
@@ -205,10 +204,6 @@ final class KeyboardSession: ObservableObject {
             return
         }
         let elapsed = changed.duration(to: now)
-        if current.phase == .listening && elapsed >= .seconds(50) {
-            fail("50-second limit. Try a shorter message.")
-            return
-        }
         let command = store.readCommand(for: current.id)
         switch current.decision(for: command) {
         case .stop:
@@ -219,24 +214,17 @@ final class KeyboardSession: ObservableObject {
             // Retain only recent IDs, even if dictation stays enabled all day.
             if seen.count == 32 { seen.removeFirst() }
             seen.append(id)
-            latest = ""
-            earlyFinal = nil
-            audio.recognize(hints: Array(options.phrases.keys.sorted().prefix(80)), punctuation: options.punctuation) { [weak self] text, final, error in
-                Task { @MainActor in
-                    self?.receive(text, final: final, error: error, id: id)
-                }
+            speech.start { [weak self] outcome in
+                self?.receive(outcome, session: current.id, request: id)
             }
             publish(.listening, request: id)
             return
         case .finish:
-            audio.endInput()
             publish(.finishing, request: current.request)
-            if let earlyFinal { deliver(earlyFinal) }
+            speech.finish()
             return
         case .cancel, .reset:
-            audio.cancel()
-            latest = ""
-            earlyFinal = nil
+            speech.cancel()
             publish(.ready)
             return
         case .wait: break
@@ -257,114 +245,29 @@ final class KeyboardSession: ObservableObject {
         }
     }
 
-    private func receive(_ transcript: String?, final: Bool, error: Bool, id: UUID) {
-        guard !paused, UIApplication.shared.isProtectedDataAvailable, let state, state.request == id, state.phase == .listening || state.phase == .finishing,
-              earlyFinal == nil else { return }
-        if let transcript { latest = transcript }
-        if final {
-            if state.phase == .finishing {
-                deliver(latest)
-            } else {
-                // Never send a result before the keyboard confirms release.
-                audio?.endInput()
-                earlyFinal = latest
-            }
-        } else if error { fail("Recognition interrupted. Try again.") }
-    }
-
-    private func deliver(_ transcript: String) {
-        guard let state, state.phase == .finishing, let id = state.request else { return }
-        let text = Writing.format(transcript, locale: locale, options: options)
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              text.utf8.count <= Transfer.byteLimit else {
-            fail("No usable speech. Try again.")
+    private func receive(_ outcome: ContinuousSpeech.Outcome, session: UUID, request: UUID) {
+        guard !paused, UIApplication.shared.isProtectedDataAvailable,
+              let state, state.id == session, state.request == request,
+              state.phase == .listening || state.phase == .finishing else { return }
+        guard case .finished(let transcript, let incomplete) = outcome, state.phase == .finishing else {
+            fail("Recognition interrupted. Try again.")
             return
         }
-        audio?.cancel()
-        latest = ""
-        earlyFinal = nil
-        publish(.result, request: id, text: text)
+        let text = Writing.format(transcript, locale: locale, options: options)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            fail(incomplete ? "Recognition interrupted. Try again." : "No speech detected.")
+            return
+        }
+        guard text.utf8.count <= Transfer.byteLimit else {
+            fail("Text exceeds the keyboard’s 512 KiB limit.")
+            return
+        }
+        publish(.result, request: request, text: text,
+                message: incomplete ? "Check text for missing words" : nil)
     }
 
     private func fail(_ message: String) {
-        audio?.cancel()
-        latest = ""
-        earlyFinal = nil
+        speech?.cancel()
         publish(.error, request: state?.request, message: message)
     }
-}
-
-/// The audio tap never stores audio. Outside a physical hold there is no
-/// recognition request to receive the input buffers.
-private final class LiveAudio {
-    private let engine = AVAudioEngine()
-    private let recognizer: SFSpeechRecognizer
-    private let gate = NSLock()
-    private var target: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private var installed = false
-    private var active = false
-    var running: Bool { engine.isRunning }
-
-    init(recognizer: SFSpeechRecognizer) { self.recognizer = recognizer }
-
-    func open() throws {
-        let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.playAndRecord, mode: .measurement, options: [.mixWithOthers, .defaultToSpeaker])
-        try audio.setActive(true)
-        active = true
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noInput }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            self.gate.lock()
-            self.target?.append(buffer)
-            self.gate.unlock()
-        }
-        installed = true
-        engine.prepare()
-        try engine.start()
-    }
-
-    func recognize(hints: [String], punctuation: Bool, callback: @escaping (String?, Bool, Bool) -> Void) {
-        cancel()
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.requiresOnDeviceRecognition = true
-        request.addsPunctuation = punctuation
-        request.shouldReportPartialResults = true
-        request.contextualStrings = hints
-        task = recognizer.recognitionTask(with: request) { result, error in
-            callback(result?.bestTranscription.formattedString, result?.isFinal == true, error != nil)
-        }
-        gate.lock()
-        target = request
-        gate.unlock()
-    }
-
-    func endInput() {
-        gate.lock()
-        let previous = target
-        target = nil
-        gate.unlock()
-        previous?.endAudio()
-    }
-
-    func cancel() {
-        endInput()
-        task?.cancel()
-        task = nil
-    }
-
-    func close() {
-        cancel()
-        if engine.isRunning { engine.stop() }
-        if installed { engine.inputNode.removeTap(onBus: 0); installed = false }
-        if active {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            active = false
-        }
-    }
-
-    private enum Failure: Error { case noInput }
 }

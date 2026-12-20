@@ -440,7 +440,7 @@ final class KeyboardViewController: UIInputViewController {
                 // may invoke textDidChange synchronously and has no receipt.
                 pending = nil
                 textDocumentProxy.insertText(text)
-                complete(hold, .consumed, "Voxa  •  Done")
+                complete(hold, .consumed, live.message ?? "Voxa  •  Done")
             default:
                 cancelHold()
             }
@@ -453,13 +453,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         if matching && live.phase == .listening {
             hold.acknowledged = true
-            state.text = status("Listening", in: live)
+            let seconds = Int(elapsed.components.seconds)
+            state.text = String(format: "Listening · %d:%02d", seconds / 60, seconds % 60)
         } else if live.phase != .ready || hold.acknowledged || elapsed > .milliseconds(2500) {
             cancelHold("Check the session in Voxa")
-            return
-        }
-        if elapsed > .seconds(52) {
-            cancelHold("Dictation timed out")
             return
         }
         if hold.heartbeat.duration(to: now) >= .milliseconds(330) {

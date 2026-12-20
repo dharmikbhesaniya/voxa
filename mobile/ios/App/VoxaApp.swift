@@ -311,7 +311,7 @@ private struct KeyboardGuide: View {
                     Text("Record in Voxa and tap Stop. Review your words, tap Send to keyboard, then choose Voxa in the other app and tap Insert.")
                 }
                 Section("Availability") {
-                    Text("Recording uses an installed on-device speech language. Each message can last up to 50 seconds. Secure fields, number pads and apps that block custom keyboards are unsupported.")
+                    Text("Recording uses an installed on-device speech language. Keep holding through pauses. Voxa joins the parts on this device and inserts them when you release. Secure fields, number pads and apps that block custom keyboards are unsupported.")
                     Text("Calls, audio changes, force-quitting or restarting your phone can end the session. Open Voxa to start again. iOS reserves the volume buttons for system controls.")
                 }
             }

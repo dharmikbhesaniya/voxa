@@ -3,7 +3,8 @@ import Foundation
 /// Written only by the containing app after an explicit handoff. Read-only for the keyboard.
 struct Transfer: Codable, Equatable {
     static let lifetime: TimeInterval = 90
-    static let byteLimit = 16_384
+    // Bound untrusted App Group messages independently of speaking time.
+    static let byteLimit = 512 * 1024
     let id: UUID
     let text: String
     let created: Date

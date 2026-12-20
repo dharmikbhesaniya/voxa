@@ -32,8 +32,8 @@ final class TransferTests: XCTestCase {
 
     func testHandoffBoundsUTF8BytesAndRejectsBlank() {
         XCTAssertThrowsError(try store.stage("    \n\t", at: epoch))
-        XCTAssertThrowsError(try store.stage(String(repeating: "😀", count: 4_097), at: epoch))
-        XCTAssertNoThrow(try store.stage(String(repeating: "x", count: 16_384), at: epoch))
+        XCTAssertThrowsError(try store.stage(String(repeating: "😀", count: Transfer.byteLimit / 4 + 1), at: epoch))
+        XCTAssertNoThrow(try store.stage(String(repeating: "x", count: Transfer.byteLimit), at: epoch))
     }
 
     func testCorruptionDoesNotBecomeInsertableText() throws {

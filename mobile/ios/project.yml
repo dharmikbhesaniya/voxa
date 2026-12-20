@@ -12,8 +12,8 @@ settings:
     SWIFT_VERSION: "5.0"
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.3.0"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "4"
 targets:
   Voxa:
     platform: iOS
@@ -43,7 +43,7 @@ targets:
   VoxaTests:
     platform: iOS
     type: bundle.unit-test
-    sources: [Tests, Shared]
+    sources: [Tests, Shared, App/ContinuousSpeech.swift, App/SpeechInput.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(VOXA_ID).tests"

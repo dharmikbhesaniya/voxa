@@ -64,6 +64,9 @@ enum Writing {
         guard !masked.replacements.isEmpty else {
             return result.utf8.count <= Transfer.byteLimit ? result : input
         }
+        // Long dictations can use the full handoff size, while a few repeated
+        // words must not expand to hundreds of KiB of saved snippets.
+        let expansionLimit = min(Transfer.byteLimit, max(16_384, input.utf8.count * 8))
         var expanded = ""
         for scalar in result.unicodeScalars {
             if let replacement = masked.replacements[scalar] {
@@ -72,7 +75,7 @@ enum Writing {
                 expanded.unicodeScalars.append(scalar)
             }
             // Never truncate a snippet or hand off a partial expansion.
-            if expanded.utf8.count > Transfer.byteLimit { return input }
+            if expanded.utf8.count > expansionLimit { return input }
         }
         return expanded
     }

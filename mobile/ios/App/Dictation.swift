@@ -11,7 +11,7 @@ final class Dictation: ObservableObject {
     }
 
     @Published private(set) var phase = Phase.idle
-    @Published private(set) var message = "Record up to 50 seconds. You can edit before inserting."
+    @Published private(set) var message = "Tap Stop when you finish speaking. You can edit before inserting."
     @Published private(set) var started = Date()
     @Published private(set) var transfer: Transfer?
     @Published var text = ""
@@ -41,8 +41,8 @@ final class Dictation: ObservableObject {
 
     private let store = TransferStore.shared
     private var sessionID: UUID?
-    private var pipeline: SpeechPipeline?
-    private var timeout: Task<Void, Never>?
+    private var input: SpeechInput?
+    private var speech: ContinuousSpeech?
     private var transferDeadline: Task<Void, Never>?
 
     func prepareOrRecord() {
@@ -67,31 +67,33 @@ final class Dictation: ObservableObject {
         }
 
         let id = UUID()
-        let speech = SpeechPipeline(recognizer: recognizer)
+        let mic = SpeechInput(recognizer: recognizer, hints: Array(options.phrases.keys.sorted().prefix(80)),
+                              punctuation: options.punctuation)
+        let stream = ContinuousSpeech(driver: mic, locale: locale)
         do {
             try clearTransfer()
             sessionID = id
-            pipeline = speech
-            try speech.start(hints: Array(options.phrases.keys.sorted().prefix(80)), punctuation: options.punctuation) { [weak self] transcript, isFinal, failed in
-                Task { @MainActor in
-                    guard let self, self.sessionID == id else { return }
-                    if let transcript { self.text = transcript }
-                    if isFinal {
-                        self.text = Writing.format(self.text, locale: self.locale, options: self.options)
-                        self.end(self.text.isEmpty ? "No speech detected." : "Ready for review.")
-                    } else if failed {
-                        self.end("Recognition stopped. Review any partial text or try another language.")
-                    }
-                }
-            }
+            input = mic
+            speech = stream
+            try mic.open(background: false)
             text = ""
             started = Date()
             message = "Listening on this device"
             phase = .listening
-            timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(50)) } catch { return }
+            stream.start(preview: { [weak self] value in
                 guard let self, self.sessionID == id else { return }
-                self.stop()
+                self.text = value
+            }) { [weak self] outcome in
+                guard let self, self.sessionID == id else { return }
+                switch outcome {
+                case .finished(let value, let incomplete):
+                    self.text = Writing.format(value, locale: self.locale, options: self.options)
+                    self.end(incomplete ? "Recognition interrupted. Review the transcript for missing words."
+                        : self.text.isEmpty ? "No speech detected." : "Ready for review.")
+                case .interrupted(let partial):
+                    self.text = partial
+                    self.end("Recognition stopped. Check the partial text or try another language.")
+                }
             }
         } catch {
             end("Could not start. Check the microphone, App Group and other recording apps.")
@@ -120,16 +122,11 @@ final class Dictation: ObservableObject {
     }
 
     func stop() {
-        guard phase == .listening, let id = sessionID else { return }
-        timeout?.cancel()
+        guard phase == .listening else { return }
         phase = .finishing
         message = "Finishing transcription…"
-        pipeline?.finishAudio()
-        timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            guard let self, self.sessionID == id else { return }
-            self.end("Timed out. Check the partial transcript before using it.")
-        }
+        speech?.finish()
+        input?.stopMicrophone()
     }
 
     func cancel(_ reason: String = "Recording discarded.") {
@@ -140,10 +137,10 @@ final class Dictation: ObservableObject {
 
     private func end(_ status: String) {
         sessionID = nil
-        timeout?.cancel()
-        timeout = nil
-        pipeline?.cancel()
-        pipeline = nil
+        speech?.cancel()
+        speech = nil
+        input?.close()
+        input = nil
         phase = .idle
         message = status
     }
@@ -157,7 +154,7 @@ final class Dictation: ObservableObject {
             message = "Switch to your destination, choose the Voxa keyboard and tap Insert."
             scheduleExpiry()
         } catch TransferStore.Failure.invalidText {
-            message = "Choose a shorter passage of up to 16 KB."
+            message = "Choose a nonempty passage of up to 512 KiB."
         } catch {
             message = "Could not share with the keyboard. Check both App Group entitlements."
         }
@@ -209,61 +206,4 @@ final class Dictation: ObservableObject {
             message = "Could not clear the keyboard handoff. Try again after unlocking the phone."
         }
     }
-}
-
-// Keep audio callbacks independent of the main actor. The UI receives only plain results.
-private final class SpeechPipeline {
-    private let recognizer: SFSpeechRecognizer
-    private let engine = AVAudioEngine()
-    private let request = SFSpeechAudioBufferRecognitionRequest()
-    private var task: SFSpeechRecognitionTask?
-    private var tapInstalled = false
-    private var sessionActive = false
-
-    init(recognizer: SFSpeechRecognizer) { self.recognizer = recognizer }
-
-    func start(hints: [String], punctuation: Bool, receive: @escaping (String?, Bool, Bool) -> Void) throws {
-        let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.record, mode: .measurement)
-        try audio.setActive(true)
-        sessionActive = true
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noInput }
-        request.requiresOnDeviceRecognition = true
-        request.addsPunctuation = punctuation
-        request.contextualStrings = hints
-        request.shouldReportPartialResults = true
-        task = recognizer.recognitionTask(with: request) { result, error in
-            receive(result?.bestTranscription.formattedString, result?.isFinal == true, error != nil)
-        }
-        let bufferRequest = request
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            bufferRequest.append(buffer)
-        }
-        tapInstalled = true
-        engine.prepare()
-        try engine.start()
-    }
-
-    func finishAudio() {
-        if engine.isRunning { engine.stop() }
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-            request.endAudio()
-        }
-        if sessionActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            sessionActive = false
-        }
-    }
-
-    func cancel() {
-        finishAudio()
-        task?.cancel()
-        task = nil
-    }
-
-    private enum Failure: Error { case noInput }
 }
