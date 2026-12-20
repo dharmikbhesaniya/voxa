@@ -1,0 +1,64 @@
+name: Voxa iPhone checks
+on:
+  push:
+    branches: [codex/local-dictation, main]
+    paths: ['mobile/ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  device-and-simulator:
+    runs-on: macos-15
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: mobile/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Generate project for local signing
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          xcodegen generate
+          mkdir -p "$RUNNER_TEMP/Install/Voxa"
+          cp -R Voxa.xcodeproj App Keyboard Shared Tests README.md Config.xcconfig Voxa.entitlements project.yml "$RUNNER_TEMP/Install/Voxa/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Voxa-iPhone-Xcode
+          path: ${{ runner.temp }}/Install/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Compile for iPhone without signing credentials
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet -project Voxa.xcodeproj -scheme Voxa -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Build" \
+            CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/Build/Build/Products/Release-iphoneos/Voxa.app"
+          test -x "$app/Voxa"
+          test -x "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard"
+          lipo -verify_arch arm64 "$app/Voxa"
+          lipo -verify_arch arm64 "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Voxa-unsigned-iphoneos.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Voxa-unsigned-iphoneos
+          path: ${{ runner.temp }}/Voxa-unsigned-iphoneos.zip
+          retention-days: 7
+          if-no-files-found: error
+      - name: Run logic tests on an iPhone simulator
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; print(next(d["udid"] for runtime,devices in reversed(list(json.load(sys.stdin)["devices"].items())) if ".iOS-" in runtime for d in devices if d["name"].startswith("iPhone")))')
+          xcodebuild -quiet -project Voxa.xcodeproj -scheme Voxa -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$RUNNER_TEMP/Simulator" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
