@@ -52,7 +52,7 @@ Leave Full Access off. In Voxa, tap **Record**, speak, then tap **Stop**. Review
 
 The containing app owns the microphone. During live sessions it discards buffers between requests. Release and cancellation take effect after the app receives the keyboard command. A missing hold heartbeat cancels after approximately 1.5 seconds. Voxa writes no audio files, reads no surrounding document text and never uses the system clipboard. Phrases and preferences stay on this device.
 
-Protected files in the App Group carry commands, temporary status and completed text. Live results clear after acknowledgment or a short timeout. Manual transfers expire after 90 seconds. Stale files are ignored if iOS suspends the app and cleaned up when the app next runs. The keyboard retains a unique receipt for a manual transfer to avoid repeating it.
+Protected files in the App Group carry commands, temporary status and completed text. Only a stop request can be read while locked. It carries random IDs and a timestamp so it can end a delayed session without exposing text. Live results clear after acknowledgment or a short timeout. Manual transfers expire after 90 seconds. Stale files are ignored if iOS suspends the app and cleaned up when the app next runs. The keyboard retains a unique receipt for a manual transfer to avoid repeating it.
 
 ### Check on your iPhone
 

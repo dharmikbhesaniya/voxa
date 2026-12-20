@@ -21,7 +21,9 @@ struct LiveCommand: Codable, Equatable {
 
     func isCurrent(at date: Date) -> Bool {
         let age = date.timeIntervalSince(updated)
-        return age >= 0 && age < Self.lifetime
+        // A stop can only close its own session. It must survive a delayed
+        // host wake, unlike commands that could record or insert text.
+        return action == .endSession || (age >= 0 && age < Self.lifetime)
     }
 }
 
@@ -94,6 +96,13 @@ struct LiveState: Codable, Equatable {
     // for every sensitive phase while reducing idle writes to the App Group.
     var refreshInterval: TimeInterval { phase == .ready ? 5 : 0.75 }
 
+    // The extension must reject stale state. A host whose existing audio
+    // engine is still active can publish a fresh ID after a scheduling gap.
+    func needsFreshConnection(at date: Date = Date()) -> Bool {
+        timeout == .untilStopped && phase == .ready &&
+            date.timeIntervalSince(updated) >= Self.standbyLimit
+    }
+
     func isCurrent(at date: Date) -> Bool {
         let age = date.timeIntervalSince(updated)
         let limit = phase == .ready ? Self.standbyLimit : Self.heartbeatLimit
@@ -149,6 +158,7 @@ struct LiveStore {
 
     let folder: URL
     private var stateURL: URL { folder.appendingPathComponent("live-state.json") }
+    private var endURL: URL { folder.appendingPathComponent("live-end.json") }
     private var commandURL: URL { folder.appendingPathComponent("live-command.json") }
     // A single byte may expand to a six-byte escape in JSON.
     private static let stateBytes = Transfer.byteLimit * 6 + 4096
@@ -160,9 +170,16 @@ struct LiveStore {
         return state
     }
 
-    func readCommand(at date: Date = Date()) -> LiveCommand? {
+    func endRequest(for session: UUID) -> LiveCommand? {
+        guard let end: LiveCommand = read(endURL, limit: Self.commandBytes),
+              end.action == .endSession, end.session == session else { return nil }
+        return end
+    }
+
+    func readCommand(for session: UUID, at date: Date = Date()) -> LiveCommand? {
+        if let end = endRequest(for: session) { return end }
         guard let command: LiveCommand = read(commandURL, limit: Self.commandBytes),
-              command.isCurrent(at: date) else { return nil }
+              command.session == session, command.isCurrent(at: date) else { return nil }
         return command
     }
 
@@ -175,7 +192,8 @@ struct LiveStore {
 
     func writeCommand(_ command: LiveCommand) throws {
         guard command.isCurrent(at: command.updated) else { throw Failure.invalidPayload }
-        try write(command, to: commandURL, limit: Self.commandBytes)
+        // A delayed keyboard heartbeat must not overwrite an explicit stop.
+        try write(command, to: command.action == .endSession ? endURL : commandURL, limit: Self.commandBytes)
     }
 
     #if !VOXA_KEYBOARD
@@ -184,9 +202,9 @@ struct LiveStore {
         try write(state, to: stateURL, limit: Self.stateBytes)
     }
 
-    func clear() throws {
+    func clear(preserveEnd: Bool = false) throws {
         var failure: Error?
-        for url in [stateURL, commandURL] {
+        for url in (preserveEnd ? [stateURL, commandURL] : [stateURL, commandURL, endURL]) {
             do { try FileManager.default.removeItem(at: url) }
             catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
             catch { failure = error }
@@ -205,6 +223,10 @@ struct LiveStore {
             flags.isExcludedFromBackup = true
             try directory.setResourceValues(flags)
         }
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        // Only the stop marker (two random IDs, action and timestamp) can
+        // be read while locked. It cannot request audio or carry any text.
+        let protection: Data.WritingOptions = file == endURL
+            ? .completeFileProtectionUntilFirstUserAuthentication : .completeFileProtection
+        try data.write(to: file, options: [.atomic, protection])
     }
 }

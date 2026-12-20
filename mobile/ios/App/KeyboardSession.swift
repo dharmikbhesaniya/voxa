@@ -17,6 +17,7 @@ final class KeyboardSession: ObservableObject {
     private var seen = [UUID]()
     private var directoryEvents: DispatchSourceFileSystemObject?
     private var paused = false
+    private var observedLock = false
     private var locale = ""
     private var options = WritingOptions()
     private var changed = ContinuousClock().now
@@ -81,6 +82,7 @@ final class KeyboardSession: ObservableObject {
         seen.removeAll()
         changed = ContinuousClock().now
         paused = false
+        observedLock = false
         state = initial
     }
 
@@ -117,21 +119,28 @@ final class KeyboardSession: ObservableObject {
             stop("Session ended when the phone locked. Microphone off.")
             return
         }
+        guard store?.endRequest(for: current.id) == nil else { stop(); return }
         paused = true
+        observedLock = !UIApplication.shared.isProtectedDataAvailable
         audio?.cancel()
         latest = ""
         earlyFinal = nil
         seen.removeAll()
-        try? store?.clear()
-        state = LiveState(id: UUID(), timeout: .untilStopped, expires: nil, updated: Date(),
+        try? store?.clear(preserveEnd: true)
+        state = LiveState(id: current.id, timeout: .untilStopped, expires: nil, updated: Date(),
                           phase: .ready, request: nil, text: nil, message: nil)
     }
 
     func dataAvailable() {
-        guard paused, state != nil, UIApplication.shared.isProtectedDataAvailable else { return }
-        guard let store, authorized, audio?.running == true else { stop(); return }
+        guard paused, let current = state, UIApplication.shared.isProtectedDataAvailable else { return }
+        reconnect(current)
+    }
+
+    private func reconnect(_ current: LiveState) {
+        guard let store, authorized, audio?.running == true,
+              store.endRequest(for: current.id) == nil else { stop(); return }
         do {
-            try store.clear()
+            try store.clear(preserveEnd: true)
             // The old keyboard instance and any delayed callback lose their IDs.
             try establishConnection(store)
         } catch {
@@ -178,8 +187,19 @@ final class KeyboardSession: ObservableObject {
         guard let current = state, let store, let audio else { return }
         let now = ContinuousClock().now
         guard audio.running, authorized else { stop(); return }
-        guard !paused else { return }
+        if paused {
+            if store.endRequest(for: current.id) != nil { stop(); return }
+            // A will-lock event can precede protection. Only recover on a
+            // confirmed unlock, even if iOS coalesces the availability event.
+            if !UIApplication.shared.isProtectedDataAvailable { observedLock = true }
+            else if observedLock { dataAvailable() }
+            return
+        }
         guard UIApplication.shared.isProtectedDataAvailable else { protectData(); return }
+        if current.needsFreshConnection() {
+            reconnect(current)
+            return
+        }
         guard !timer.hasExpired(instant: now) else {
             stop("Idle timeout reached. Microphone off.")
             return
@@ -189,7 +209,7 @@ final class KeyboardSession: ObservableObject {
             fail("50-second limit. Try a shorter message.")
             return
         }
-        let command = store.readCommand()
+        let command = store.readCommand(for: current.id)
         switch current.decision(for: command) {
         case .stop:
             stop()

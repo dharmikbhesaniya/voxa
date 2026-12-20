@@ -79,14 +79,14 @@ final class LiveSessionTests: XCTestCase {
         try store.writeCommand(command(.hold))
         try store.writeCommand(command(.finish))
         XCTAssertEqual(store.readState(at: now), result)
-        XCTAssertEqual(store.readCommand(at: now), command(.finish))
-        XCTAssertNil(store.readCommand(at: now.addingTimeInterval(1.5)))
+        XCTAssertEqual(store.readCommand(for: session, at: now), command(.finish))
+        XCTAssertNil(store.readCommand(for: session, at: now.addingTimeInterval(1.5)))
         XCTAssertNotNil(store.readState(at: now.addingTimeInterval(1.5)))
         XCTAssertNil(store.readState(at: now.addingTimeInterval(3)))
         try store.clear()
         try store.clear()
         XCTAssertNil(store.readState(at: now))
-        XCTAssertNil(store.readCommand(at: now))
+        XCTAssertNil(store.readCommand(for: session, at: now))
         XCTAssertEqual(manual.read(at: now), item)
     }
 
@@ -105,8 +105,8 @@ final class LiveSessionTests: XCTestCase {
         var oversized = try JSONEncoder().encode(command(.hold))
         oversized.append(Data(repeating: 32, count: 1024))
         try oversized.write(to: commandURL)
-        XCTAssertNil(store.readCommand(at: now))
+        XCTAssertNil(store.readCommand(for: session, at: now))
         try Data("broken".utf8).write(to: commandURL)
-        XCTAssertNil(store.readCommand(at: now))
+        XCTAssertNil(store.readCommand(for: session, at: now))
     }
 }

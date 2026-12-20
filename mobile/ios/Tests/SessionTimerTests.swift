@@ -49,7 +49,7 @@ final class SessionTimerTests: XCTestCase {
         }
     }
 
-    func testEndSessionIsScopedToCurrentHostAndFreshCommand() {
+    func testEndSessionIsScopedToCurrentHostEvenAfterDelay() {
         let end = LiveCommand(session: session, request: UUID(), action: .endSession, updated: origin)
         let other = LiveCommand(session: UUID(), request: request, action: .endSession, updated: origin)
         for phase: LivePhase in [.ready, .listening, .finishing, .result, .error] {
@@ -59,7 +59,7 @@ final class SessionTimerTests: XCTestCase {
             XCTAssertTrue(state.isCurrent(at: origin))
             XCTAssertEqual(state.decision(for: end, at: origin), .stop)
             XCTAssertNotEqual(state.decision(for: other, at: origin), .stop)
-            XCTAssertNotEqual(state.decision(for: end, at: origin.addingTimeInterval(1.5)), .stop)
+            XCTAssertEqual(state.decision(for: end, at: origin.addingTimeInterval(2)), .stop)
         }
     }
 
@@ -74,6 +74,42 @@ final class SessionTimerTests: XCTestCase {
         XCTAssertFalse(result.isCurrent(at: origin.addingTimeInterval(3)))
         let idle = ready(SessionTimer(.untilStopped, at: origin, instant: clock), updated: origin)
         XCTAssertFalse(idle.isCurrent(at: origin.addingTimeInterval(LiveState.standbyLimit)))
+    }
+
+    func testStopSurvivesLockAndLateHeartbeatButNeverAffectsNextSession() throws {
+        let store = LiveStore(folder: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true))
+        defer { try? FileManager.default.removeItem(at: store.folder) }
+        let end = LiveCommand(session: session, request: UUID(), action: .endSession, updated: origin)
+        try store.writeCommand(end)
+        try store.clear(preserveEnd: true)
+        let later = origin.addingTimeInterval(120)
+        try store.writeCommand(LiveCommand(session: session, request: request, action: .hold, updated: later))
+        XCTAssertEqual(store.readCommand(for: session, at: later), end)
+        let nextSession = UUID()
+        XCTAssertNil(store.readCommand(for: nextSession, at: later))
+        let hold = LiveCommand(session: nextSession, request: request, action: .hold, updated: later)
+        try store.writeCommand(hold)
+        XCTAssertEqual(store.readCommand(for: nextSession, at: later), hold)
+        try store.clear()
+        XCTAssertNil(store.endRequest(for: session))
+    }
+
+    func testOnlyUntimedStandbyCanRefreshAfterDelayAndOldHoldsAreRejected() {
+        let later = origin.addingTimeInterval(130)
+        let idle = ready(SessionTimer(.untilStopped, at: origin, instant: clock), updated: origin)
+        XCTAssertFalse(idle.needsFreshConnection(at: origin))
+        XCTAssertTrue(idle.needsFreshConnection(at: later))
+        XCTAssertFalse(idle.isCurrent(at: later))
+        let replacement = LiveState(id: UUID(), timeout: .untilStopped, expires: nil, updated: later,
+                                    phase: .ready, request: nil, text: nil, message: nil)
+        let delayed = LiveCommand(session: idle.id, request: request, action: .hold, updated: later)
+        XCTAssertEqual(replacement.decision(for: delayed, at: later), .wait)
+        let timed = ready(SessionTimer(.twoMinutes, at: origin, instant: clock), updated: origin)
+        XCTAssertFalse(timed.needsFreshConnection(at: later))
+        let active = LiveState(id: session, timeout: .untilStopped, expires: nil, updated: origin,
+                               phase: .listening, request: request, text: nil, message: nil)
+        XCTAssertFalse(active.needsFreshConnection(at: later))
     }
 
     func testMissingDeadlineCannotTurnTimedSessionIntoUntimedSession() {

@@ -213,8 +213,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func stopPending(for id: UUID) -> Bool {
-        guard let command = liveStore?.readCommand() else { return false }
-        return command.session == id && command.action == .endSession
+        liveStore?.endRequest(for: id) != nil
     }
 
     @objc private func endSession() {
