@@ -21,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Record speech on this iPhone. Optional keyboard sessions keep the microphone active for up to two minutes. Speech recognition runs on this device.</string>
+	<string>Record speech on this iPhone. The microphone stays active during a keyboard session, including in the background, until you stop it or it times out. Speech recognition runs on this device.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Voxa uses on-device speech recognition to turn your voice into text.</string>
 	<key>UIApplicationSceneManifest</key>

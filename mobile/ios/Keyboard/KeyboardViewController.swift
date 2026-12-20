@@ -1,6 +1,6 @@
 import UIKit
 
-/// The containing app owns the microphone. The keyboard shares only hold
+/// The containing app owns the microphone. The keyboard shares only session
 /// commands, never document identifiers, typed keys or surrounding text.
 final class KeyboardViewController: UIInputViewController {
     private let rows = UIStackView()
@@ -10,6 +10,9 @@ final class KeyboardViewController: UIInputViewController {
     private let store = TransferStore.shared
     private lazy var liveStore = store.map { LiveStore(folder: $0.folder) }
     private let mic = HoldButton(frame: .zero)
+    private let end = UIButton(type: .system)
+    private var displayedSession: UUID?
+    private var ending: UUID?
     private var visible = false
     private var pending: Hold?
     private var notice: (String, Date)?
@@ -69,7 +72,7 @@ final class KeyboardViewController: UIInputViewController {
         mic.setImage(UIImage(systemName: "mic.fill"), for: .normal)
         mic.isHidden = true
         mic.isExclusiveTouch = true
-        let micWidth = mic.widthAnchor.constraint(equalToConstant: 130)
+        let micWidth = mic.widthAnchor.constraint(equalToConstant: 120)
         micWidth.priority = .defaultHigh
         micWidth.isActive = true
         mic.addTarget(self, action: #selector(beginHold), for: .touchDown)
@@ -80,6 +83,21 @@ final class KeyboardViewController: UIInputViewController {
             if self.pending == nil { self.start(accessibleToggle: true) } else { self.releaseHold() }
         }
         banner.addArrangedSubview(mic)
+
+        end.setTitle("End", for: .normal)
+        end.setTitleColor(.white, for: .normal)
+        end.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        end.backgroundColor = .white.withAlphaComponent(0.14)
+        end.layer.cornerRadius = 9
+        end.accessibilityLabel = "End keyboard session"
+        end.accessibilityHint = "Stops the microphone and discards any pending dictation."
+        end.isHidden = true
+        end.isExclusiveTouch = true
+        let endWidth = end.widthAnchor.constraint(equalToConstant: 52)
+        endWidth.priority = .defaultHigh
+        endWidth.isActive = true
+        end.addTarget(self, action: #selector(endSession), for: .touchUpInside)
+        banner.addArrangedSubview(end)
 
         rows.axis = .vertical
         rows.distribution = .fillEqually
@@ -142,6 +160,8 @@ final class KeyboardViewController: UIInputViewController {
         destination = nil
         insert.isHidden = true
         mic.isHidden = true
+        end.isHidden = true
+        displayedSession = nil
         super.viewWillDisappear(animated)
     }
 
@@ -180,12 +200,75 @@ final class KeyboardViewController: UIInputViewController {
         return true
     }
 
+    private func status(_ label: String, in live: LiveState) -> String {
+        guard let expires = live.expires else { return label }
+        let seconds = max(0, Int(ceil(expires.timeIntervalSinceNow)))
+        let remaining: String
+        switch seconds {
+        case 0..<60: remaining = "\(seconds)s"
+        case 60..<3600: remaining = String(format: "%d:%02d", seconds / 60, seconds % 60)
+        default: remaining = "\(seconds / 3600)h"
+        }
+        return "\(label) · \(remaining)"
+    }
+
+    private func stopPending(for id: UUID) -> Bool {
+        guard let command = liveStore?.readCommand() else { return false }
+        return command.session == id && command.action == .endSession
+    }
+
+    @objc private func endSession() {
+        guard visible, view.window != nil, hasFullAccess, !end.isHidden,
+              let liveStore, let live = liveStore.readState(), live.id == displayedSession else {
+            refresh()
+            return
+        }
+        // Invalidate the local insertion capability before hiding the mic.
+        // A delayed touch cancellation must never overwrite the stop command.
+        pending = nil
+        mic.isHidden = true
+        notice = nil
+        scheduleRefresh()
+        do {
+            try liveStore.writeCommand(LiveCommand(session: live.id, request: UUID(),
+                                                   action: .endSession, updated: Date()))
+            ending = live.id
+            end.isEnabled = false
+            state.text = "Ending session…"
+        } catch {
+            notice = ("End failed. Stop in Voxa.", Date().addingTimeInterval(3))
+            state.text = notice?.0
+        }
+    }
+
     private func refresh() {
         guard visible, viewIfLoaded?.window != nil else {
             cancelHold()
             return
         }
         let live = liveStore?.readState()
+        // Latch the displayed ID during a tap so it cannot end a newer session.
+        if !end.isTracking { displayedSession = hasFullAccess ? live?.id : nil }
+        end.isHidden = !hasFullAccess || live == nil
+        if let live, hasFullAccess, stopPending(for: live.id) {
+            if pending != nil {
+                pending = nil
+                scheduleRefresh()
+            }
+            ending = live.id
+            end.isEnabled = false
+            mic.isHidden = true
+            insert.isHidden = true
+            state.text = "Ending session…"
+            return
+        }
+        end.isEnabled = true
+        if let ending {
+            self.ending = nil
+            if live?.id == ending {
+                notice = ("Still active. Try End again.", Date().addingTimeInterval(3))
+            }
+        }
         if let hold = pending {
             guard let live, supported, hasFullAccess, live.id == hold.session,
                   textDocumentProxy.documentIdentifier == hold.document else {
@@ -203,16 +286,15 @@ final class KeyboardViewController: UIInputViewController {
             state.text = message
             return
         }
-        state.text = "Voxa  •  Record in the app"
+        state.text = "Voxa  •  Start a session in the app"
         guard supported else {
             mic.isHidden = true
             state.text = "Voxa  •  Insertion unavailable"
             return
         }
         if let live, hasFullAccess {
-            let seconds = max(0, Int(ceil(live.expires.timeIntervalSinceNow)))
             if live.phase == .ready {
-                state.text = "Voxa  •  Ready  ·  \(seconds)s"
+                state.text = status("Ready", in: live)
                 mic.backgroundColor = mint
                 mic.setTitle("  Hold to talk", for: .normal)
                 mic.accessibilityLabel = "Start dictation"
@@ -220,7 +302,7 @@ final class KeyboardViewController: UIInputViewController {
                 mic.isHidden = false
             } else {
                 mic.isHidden = true
-                state.text = live.phase == .error ? "Check the session in Voxa" : "Voxa  •  Waiting  ·  \(seconds)s"
+                state.text = live.phase == .error ? "Check the session in Voxa" : status("Waiting", in: live)
             }
             return
         }
@@ -258,7 +340,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func send(_ action: LiveAction, for hold: Hold) -> Bool {
-        guard hasFullAccess, let liveStore else { return false }
+        guard hasFullAccess, let liveStore, liveStore.readState()?.id == hold.session,
+              ending == nil, !stopPending(for: hold.session) else { return false }
         do {
             try liveStore.writeCommand(LiveCommand(session: hold.session, request: hold.id,
                                                action: action, updated: Date()))
@@ -272,7 +355,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func start(accessibleToggle: Bool) {
         guard visible, view.window != nil, pending == nil, !mic.isHidden, supported, hasFullAccess,
-              let live = liveStore?.readState(), live.phase == .ready else { return }
+              let live = liveStore?.readState(), live.id == displayedSession, live.phase == .ready else { return }
         let hold = Hold(session: live.id, document: textDocumentProxy.documentIdentifier,
                         accessibleToggle: accessibleToggle)
         pending = hold
@@ -344,6 +427,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         if hold.released != nil {
             guard matching else { cancelHold(); return }
+            // Let a tap on End finish before committing a pending result.
+            if end.isTracking { return }
             switch live.phase {
             case .listening, .finishing:
                 return
@@ -369,8 +454,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if matching && live.phase == .listening {
             hold.acknowledged = true
-            let seconds = max(0, Int(ceil(live.expires.timeIntervalSinceNow)))
-            state.text = "Listening  ·  \(seconds)s"
+            state.text = status("Listening", in: live)
         } else if live.phase != .ready || hold.acknowledged || elapsed > .milliseconds(2500) {
             cancelHold("Check the session in Voxa")
             return

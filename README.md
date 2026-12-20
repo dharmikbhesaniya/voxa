@@ -5,7 +5,7 @@ Dictate, edit, and keep notes on your own computer. This experimental desktop ap
 ## Mobile test builds
 
 - **[Android 13+ on ARM64](mobile/android/README.md)** includes offline Whisper Base, a volume-button shortcut and an optional voice keyboard. Choose Volume up or Volume down, complete setup and tap Start shortcut. With Resume after restart enabled, the shortcut returns after the first unlock. Keep your usual keyboard, hold the button while speaking in a text field and release to insert. The Android guide covers APK installation, checksums and building from source.
-- **[iPhone with iOS 18+](mobile/ios/README.md)** supports on-device speech, writing preferences, custom phrases and hold-to-talk on the Voxa keyboard. An optional two-minute session keeps the microphone active while you switch apps. With keyboard Full Access off, you can review and insert text manually. Use Xcode and your free Apple Account to sign and install on your iPhone.
+- **[iPhone with iOS 18+](mobile/ios/README.md)** supports on-device speech, writing preferences, custom phrases and hold-to-talk on the Voxa keyboard. Choose **Keep ready → Until stopped** and confirm **Start keyboard session** to dictate across apps. The microphone stays active throughout the session. Tap **End** on the keyboard or choose an idle timeout to conserve battery. Without keyboard Full Access, you can review and insert text manually. Install with Xcode and a free Apple Account.
 
 The phone projects live under `mobile/`. The commands below are for the desktop app.
 

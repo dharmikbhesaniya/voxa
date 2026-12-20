@@ -2,9 +2,11 @@ import AVFoundation
 import Combine
 import Foundation
 import Speech
+import UIKit
+import Darwin
 
 /// A session is started only from the foreground with explicit consent.
-/// A keyboard command cannot open the microphone or extend this deadline.
+/// A keyboard command cannot open the microphone or change the timeout.
 @MainActor
 final class KeyboardSession: ObservableObject {
     @Published private(set) var state: LiveState?
@@ -12,11 +14,13 @@ final class KeyboardSession: ObservableObject {
     private let store = TransferStore.shared.map { LiveStore(folder: $0.folder) }
     private var audio: LiveAudio?
     private var poll: Task<Void, Never>?
-    private var seen = Set<UUID>()
+    private var seen = [UUID]()
+    private var directoryEvents: DispatchSourceFileSystemObject?
+    private var paused = false
     private var locale = ""
     private var options = WritingOptions()
     private var changed = ContinuousClock().now
-    private var deadline = ContinuousClock().now
+    private var timer = SessionTimer(.untilStopped)
     private var earlyFinal: String?
     private var latest = ""
 
@@ -25,8 +29,9 @@ final class KeyboardSession: ObservableObject {
         try? store?.clear()
     }
 
-    func begin(locale: String, options: WritingOptions) {
-        guard state == nil else { return }
+    func begin(locale: String, options: WritingOptions, timeout: KeyboardTimeout) {
+        guard state == nil, UIApplication.shared.applicationState == .active,
+              UIApplication.shared.isProtectedDataAvailable else { return }
         notice = nil
         guard let store else {
             notice = "Check that the app and keyboard have the same App Group in Xcode."
@@ -53,18 +58,15 @@ final class KeyboardSession: ObservableObject {
         do {
             try store.clear()
             try engine.open()
-            let now = Date()
-            let initial = LiveState(id: UUID(), expires: now.addingTimeInterval(LiveState.lifetime), updated: now,
-                                    phase: .ready, request: nil, text: nil, message: nil)
-            try store.writeState(initial)
-            state = initial
-            changed = ContinuousClock().now
-            deadline = changed.advanced(by: .seconds(120))
+            timer = SessionTimer(timeout)
+            try establishConnection(store)
+            watchCommands(in: store.folder)
             poll = Task { [weak self] in
                 while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-                    guard let self else { return }
-                    self.tick()
+                    guard let delay = self?.pollDelay else { return }
+                    do { try await Task.sleep(for: delay) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    self?.tick()
                 }
             }
         } catch {
@@ -72,9 +74,77 @@ final class KeyboardSession: ObservableObject {
         }
     }
 
+    private func establishConnection(_ store: LiveStore) throws {
+        let initial = LiveState(id: UUID(), timeout: timer.timeout, expires: timer.expires,
+                                updated: Date(), phase: .ready, request: nil, text: nil, message: nil)
+        try store.writeState(initial)
+        seen.removeAll()
+        changed = ContinuousClock().now
+        paused = false
+        state = initial
+    }
+
+    // Atomic renames in the group directory wake the host promptly. In standby
+    // the slower poll checks permissions and covers coalesced filesystem events.
+    private func watchCommands(in folder: URL) {
+        let fd = Darwin.open(folder.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+        source.setCancelHandler { Darwin.close(fd) }
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in self?.tick() }
+        }
+        directoryEvents = source
+        source.resume()
+    }
+
+    private var pollDelay: Duration {
+        if paused { return .seconds(2) }
+        if state?.phase == .ready, directoryEvents != nil { return .milliseconds(850) }
+        return .milliseconds(120)
+    }
+
+    private var authorized: Bool {
+        AVAudioApplication.shared.recordPermission == .granted &&
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    // In untimed mode keep only the already-open audio engine. No recognition
+    // request or readable handoff should survive the protected-data boundary.
+    func protectData() {
+        guard let current = state, !paused else { return }
+        guard current.timeout == .untilStopped else {
+            stop("Session ended when the phone locked. Microphone off.")
+            return
+        }
+        paused = true
+        audio?.cancel()
+        latest = ""
+        earlyFinal = nil
+        seen.removeAll()
+        try? store?.clear()
+        state = LiveState(id: UUID(), timeout: .untilStopped, expires: nil, updated: Date(),
+                          phase: .ready, request: nil, text: nil, message: nil)
+    }
+
+    func dataAvailable() {
+        guard paused, state != nil, UIApplication.shared.isProtectedDataAvailable else { return }
+        guard let store, authorized, audio?.running == true else { stop(); return }
+        do {
+            try store.clear()
+            // The old keyboard instance and any delayed callback lose their IDs.
+            try establishConnection(store)
+        } catch {
+            stop("Could not reconnect the keyboard. Microphone off.")
+        }
+    }
+
     func stop(_ message: String = "Keyboard session ended. Microphone off.") {
         poll?.cancel()
         poll = nil
+        directoryEvents?.cancel()
+        directoryEvents = nil
+        paused = false
         state = nil
         audio?.close()
         audio = nil
@@ -87,29 +157,31 @@ final class KeyboardSession: ObservableObject {
 
     private func publish(_ phase: LivePhase, request: UUID? = nil, text: String? = nil,
                          message: String? = nil, heartbeat: Bool = false) {
-        guard let previous = state, let store else { return }
-        let next = LiveState(id: previous.id, expires: previous.expires, updated: Date(),
-                             phase: phase, request: request, text: text, message: message)
-        guard next.isCurrent(at: Date()), ContinuousClock().now < deadline else {
-            stop()
-            return
-        }
+        guard !paused, let previous = state, let store else { return }
+        let now = Date()
+        let instant = ContinuousClock().now
+        guard !timer.hasExpired(at: now, instant: instant) else { stop(); return }
+        if !heartbeat { timer.transition(to: phase, at: now, instant: instant) }
+        let next = LiveState(id: previous.id, timeout: timer.timeout, expires: timer.expires,
+                             updated: now, phase: phase, request: request, text: text, message: message)
         do {
             try store.writeState(next)
-            if !heartbeat { changed = ContinuousClock().now }
+            if !heartbeat { changed = instant }
             state = next
         } catch {
-            stop("Keyboard connection lost. Microphone off.")
+            if !UIApplication.shared.isProtectedDataAvailable { protectData() }
+            else { stop("Keyboard connection lost. Microphone off.") }
         }
     }
 
     private func tick() {
         guard let current = state, let store, let audio else { return }
         let now = ContinuousClock().now
-        guard now < deadline, audio.running,
-              AVAudioApplication.shared.recordPermission == .granted,
-              SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            stop()
+        guard audio.running, authorized else { stop(); return }
+        guard !paused else { return }
+        guard UIApplication.shared.isProtectedDataAvailable else { protectData(); return }
+        guard !timer.hasExpired(instant: now) else {
+            stop("Idle timeout reached. Microphone off.")
             return
         }
         let elapsed = changed.duration(to: now)
@@ -123,7 +195,10 @@ final class KeyboardSession: ObservableObject {
             stop()
             return
         case .start(let id):
-            guard seen.insert(id).inserted else { break }
+            guard !seen.contains(id) else { break }
+            // Retain only recent IDs, even if dictation stays enabled all day.
+            if seen.count == 32 { seen.removeFirst() }
+            seen.append(id)
             latest = ""
             earlyFinal = nil
             audio.recognize(hints: Array(options.phrases.keys.sorted().prefix(80)), punctuation: options.punctuation) { [weak self] text, final, error in
@@ -156,14 +231,14 @@ final class KeyboardSession: ObservableObject {
             return
         default: break
         }
-        if Date().timeIntervalSince(current.updated) >= 0.75 {
+        if Date().timeIntervalSince(current.updated) >= current.refreshInterval {
             publish(current.phase, request: current.request, text: current.text,
                     message: current.message, heartbeat: true)
         }
     }
 
     private func receive(_ transcript: String?, final: Bool, error: Bool, id: UUID) {
-        guard let state, state.request == id, state.phase == .listening || state.phase == .finishing,
+        guard !paused, UIApplication.shared.isProtectedDataAvailable, let state, state.request == id, state.phase == .listening || state.phase == .finishing,
               earlyFinal == nil else { return }
         if let transcript { latest = transcript }
         if final {

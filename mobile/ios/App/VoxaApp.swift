@@ -21,9 +21,17 @@ private struct RecorderScreen: View {
     @State private var setup = false
     @State private var writing = false
     @State private var consent = false
+    @AppStorage("keyboardTimeout") private var timeout = KeyboardTimeout.untilStopped
 
     private var idle: Bool { model.phase == .idle && session.state == nil }
     private var listening: Bool { model.phase == .listening }
+    private var confirmation: String {
+        let duration = timeout == .untilStopped
+            ? "The microphone stays active in the background, even when locked, until you end the session or iOS interrupts it."
+            : "The microphone stays active in the background. Voxa ends the session after " + timeout.label + " of inactivity."
+        return duration + " This uses battery. Only keyboard holds are transcribed. Tap End on the keyboard or End session in Voxa to stop."
+    }
+
     private var interrupted: String { "Recording interrupted. Start again when ready." }
 
     var body: some View {
@@ -61,17 +69,18 @@ private struct RecorderScreen: View {
             }
             .sheet(isPresented: $setup) { KeyboardGuide() }
             .sheet(isPresented: $writing) { WritingSettings(value: $model.options) }
-            .alert("Start a two-minute session?", isPresented: $consent) {
+            .alert("Keep the microphone active?", isPresented: $consent) {
                 Button("Start session") {
                     guard idle, scene == .active, model.transfer == nil else { return }
-                    session.begin(locale: model.locale, options: model.options)
+                    session.begin(locale: model.locale, options: model.options, timeout: timeout)
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("The microphone stays active even when you leave Voxa. Voxa transcribes while a hold is active. There can be a short delay when you release. Hold the mic on the Voxa keyboard to dictate and release to insert. Come back here to stop early.")
+                Text(confirmation)
             }
             .onChange(of: scene, initial: true) { _, state in
                 if state == .active {
+                    session.dataAvailable()
                     if session.state == nil { model.refresh() }
                 } else {
                     // Only a separately confirmed keyboard session can continue.
@@ -79,7 +88,11 @@ private struct RecorderScreen: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-                interrupt()
+                model.cancel(interrupted)
+                session.protectData()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                session.dataAvailable()
             }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
                 interrupt()
@@ -106,12 +119,23 @@ private struct RecorderScreen: View {
         VStack(spacing: 18) {
             Label("Microphone active", systemImage: "mic.fill")
                 .font(.headline).foregroundStyle(.orange)
-            Text(current.expires, style: .timer)
-                .font(.system(size: 54, weight: .semibold, design: .rounded))
-                .monospacedDigit().fixedSize()
+            if let expires = current.expires {
+                VStack(spacing: 4) {
+                    Text(expires, style: .timer)
+                        .font(.system(size: 48, weight: .semibold, design: .rounded))
+                        .monospacedDigit().fixedSize()
+                    Text("Idle time remaining").font(.caption)
+                }
+            } else {
+                Label(current.timeout == .untilStopped ? "Ready until stopped" : "Dictation active",
+                      systemImage: "waveform")
+                    .font(.title2.bold()).foregroundStyle(mint)
+            }
             Text("Open Notes or Messages. Hold the globe key and choose Voxa. Hold the mic until Listening appears, speak and release.")
                 .multilineTextAlignment(.center)
-            Text("Voxa stops transcribing when it receives your release. The microphone stays active until this timer ends or you stop it.")
+            Text(current.timeout == .untilStopped
+                 ? "The microphone stays active between holds, including when locked. Tap End on the keyboard or stop here."
+                 : "The idle timer restarts after each hold. Tap End on the keyboard or stop here.")
                 .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.white.opacity(0.82))
             Button { session.stop() } label: {
                 Label("End session", systemImage: "stop.fill")
@@ -132,13 +156,25 @@ private struct RecorderScreen: View {
                 Button("Set up") { setup = true }
                     .font(.subheadline.weight(.semibold)).disabled(!idle)
             }
-            Text("Start here, then hold the mic on the Voxa keyboard. Release to type at your cursor. Live sessions need keyboard Full Access.")
+            HStack {
+                Text("Keep ready").font(.subheadline.weight(.medium))
+                Spacer()
+                Picker("Keep ready", selection: $timeout) {
+                    ForEach(KeyboardTimeout.allCases, id: \.self) { choice in
+                        Text(choice.label).tag(choice)
+                    }
+                }
+                .labelsHidden().pickerStyle(.menu).disabled(!idle)
+            }
+            Text(timeout == .untilStopped
+                 ? "Start once, then hold the mic on the Voxa keyboard in other apps. The microphone stays active until you stop it or iOS interrupts."
+                 : "The microphone stays active between holds. Each new dictation resets the idle timer.")
                 .font(.subheadline).foregroundStyle(.secondary)
             Button {
                 editing = false
                 if model.authorized { consent = true } else { model.requestPermissions() }
             } label: {
-                Label("Start keyboard session", systemImage: "timer")
+                Label("Start keyboard session", systemImage: "keyboard")
                     .frame(maxWidth: .infinity).padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent).tint(pine)
@@ -265,17 +301,18 @@ private struct KeyboardGuide: View {
                     Text("For live sessions, tap Voxa in that list and turn on Allow Full Access. This lets the keyboard send press and release commands to the app. iOS also grants network capability. Voxa uses no network connection or clipboard.")
                 }
                 Section("Hold to talk") {
-                    Text("1. Tap Start keyboard session. Grant microphone and speech permissions if asked, then tap again to confirm.")
+                    Text("1. Choose Until stopped to stay ready, or set an idle timer. Tap Start keyboard session. Allow microphone and speech permissions if asked, then tap again to confirm.")
                     Text("2. Open Notes and tap in your document. Hold the globe key and choose Voxa.")
                     Text("3. Hold the mic, wait for Listening, speak and release. Keep the cursor still. Slide off the mic to cancel.")
-                    Text("The mic is active for two minutes, including while Voxa is in the background. Release ends transcription after a short delay. If the keyboard disconnects, Voxa times out the hold. Return to Voxa to end early.")
+                    Text("The microphone stays active for the entire session, including in the background. This uses battery. Recognition stops when Voxa receives your release. Tap End on the keyboard or End session in Voxa to turn the microphone off.")
+                    Text("Until stopped keeps the microphone active through screen locks if iOS permits. Losing access to protected data cancels any hold. Unlocking can reconnect an active session. Timed sessions end when protected data becomes unavailable.")
                 }
                 Section("Without Full Access") {
                     Text("Record in Voxa and tap Stop. Review your words, tap Send to keyboard, then choose Voxa in the other app and tap Insert.")
                 }
                 Section("Availability") {
                     Text("Recording uses an installed on-device speech language. Each message can last up to 50 seconds. Secure fields, number pads and apps that block custom keyboards are unsupported.")
-                    Text("Start another session after restarting your phone or closing Voxa from the app switcher. iOS reserves the volume buttons for system controls.")
+                    Text("Calls, audio changes, force-quitting or restarting your phone can end the session. Open Voxa to start again. iOS reserves the volume buttons for system controls.")
                 }
             }
             .navigationTitle("Voxa keyboard")

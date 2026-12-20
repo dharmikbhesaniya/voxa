@@ -14,7 +14,8 @@ final class LiveSessionTests: XCTestCase {
     }
 
     private func state(_ phase: LivePhase, text: String? = nil, lifetime: TimeInterval = 120) -> LiveState {
-        LiveState(id: session, expires: now.addingTimeInterval(lifetime), updated: now, phase: phase,
+        LiveState(id: session, timeout: .twoMinutes,
+                  expires: phase == .ready ? now.addingTimeInterval(lifetime) : nil, updated: now, phase: phase,
                   request: phase == .ready ? nil : request, text: text, message: nil)
     }
 
@@ -25,10 +26,10 @@ final class LiveSessionTests: XCTestCase {
     func testSessionStopsOnExpiryClockRollbackOrLostHeartbeat() {
         let ready = state(.ready)
         XCTAssertTrue(ready.isCurrent(at: now.addingTimeInterval(2.99)))
-        for date in [now.addingTimeInterval(-1), now.addingTimeInterval(3)] {
+        for date in [now.addingTimeInterval(-1), now.addingTimeInterval(LiveState.standbyLimit)] {
             XCTAssertEqual(ready.decision(for: command(.hold), at: date), .stop)
         }
-        let lastSecond = state(.listening, lifetime: 1)
+        let lastSecond = state(.ready, lifetime: 1)
         XCTAssertEqual(lastSecond.decision(for: command(.hold), at: now.addingTimeInterval(1)), .stop)
         XCTAssertFalse(state(.ready, lifetime: 121).isCurrent(at: now))
     }

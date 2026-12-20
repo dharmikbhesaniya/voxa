@@ -5,7 +5,7 @@ enum LivePhase: String, Codable {
 }
 
 enum LiveAction: String, Codable {
-    case hold, finish, cancel, consumed
+    case hold, finish, cancel, consumed, endSession
 }
 
 enum LiveDecision: Equatable {
@@ -25,23 +25,84 @@ struct LiveCommand: Codable, Equatable {
     }
 }
 
+/// Only this preference persists. It never authorizes a new microphone session.
+enum KeyboardTimeout: String, Codable, CaseIterable {
+    case untilStopped, oneHour, fifteenMinutes, fiveMinutes, twoMinutes
+
+    var label: String {
+        switch self {
+        case .untilStopped: return "Until stopped"
+        case .oneHour: return "1 hour"
+        case .fifteenMinutes: return "15 minutes"
+        case .fiveMinutes: return "5 minutes"
+        case .twoMinutes: return "2 minutes"
+        }
+    }
+
+    var seconds: TimeInterval? {
+        switch self {
+        case .untilStopped: return nil
+        case .oneHour: return 3600
+        case .fifteenMinutes: return 900
+        case .fiveMinutes: return 300
+        case .twoMinutes: return 120
+        }
+    }
+}
+
+/// The host owns both clocks. A state heartbeat never renews the idle timeout.
+/// A real hold pauses the timer, so expiry never cuts off a sentence.
+struct SessionTimer {
+    let timeout: KeyboardTimeout
+    private(set) var expires: Date?
+    private var deadline: ContinuousClock.Instant?
+
+    init(_ timeout: KeyboardTimeout, at date: Date = Date(),
+         instant: ContinuousClock.Instant = ContinuousClock().now) {
+        self.timeout = timeout
+        transition(to: .ready, at: date, instant: instant)
+    }
+
+    mutating func transition(to phase: LivePhase, at date: Date = Date(),
+                             instant: ContinuousClock.Instant = ContinuousClock().now) {
+        let seconds = phase == .ready ? timeout.seconds : nil
+        expires = seconds.map { date.addingTimeInterval($0) }
+        deadline = seconds.map { instant.advanced(by: .seconds($0)) }
+    }
+
+    func hasExpired(at date: Date = Date(), instant: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
+        if let expires, date >= expires { return true }
+        if let deadline, instant >= deadline { return true }
+        return false
+    }
+}
+
 struct LiveState: Codable, Equatable {
-    static let lifetime: TimeInterval = 120
     static let heartbeatLimit: TimeInterval = 3
+    static let standbyLimit: TimeInterval = 12
 
     let id: UUID
-    let expires: Date
+    let timeout: KeyboardTimeout
+    let expires: Date?
     let updated: Date
     let phase: LivePhase
     let request: UUID?
     let text: String?
     let message: String?
 
+    // Standby status contains no transcript. Keep the short stale-data cutoff
+    // for every sensitive phase while reducing idle writes to the App Group.
+    var refreshInterval: TimeInterval { phase == .ready ? 5 : 0.75 }
+
     func isCurrent(at date: Date) -> Bool {
         let age = date.timeIntervalSince(updated)
-        guard age >= 0, age < Self.heartbeatLimit, date < expires,
-              expires.timeIntervalSince(updated) <= Self.lifetime,
-              (message?.utf8.count ?? 0) <= 512 else { return false }
+        let limit = phase == .ready ? Self.standbyLimit : Self.heartbeatLimit
+        guard age >= 0, age < limit, (message?.utf8.count ?? 0) <= 512 else { return false }
+        if phase == .ready, let seconds = timeout.seconds {
+            guard let expires, date < expires, expires.timeIntervalSince(updated) <= seconds else { return false }
+        } else if expires != nil {
+            return false
+        }
         switch phase {
         case .ready:
             return request == nil && text == nil
@@ -62,6 +123,8 @@ struct LiveState: Codable, Equatable {
         let current = command.flatMap { item in
             item.session == id && item.isCurrent(at: date) ? item : nil
         }
+        // Ending a session is independent of any active utterance.
+        if current?.action == .endSession { return .stop }
         let action = current?.request == request ? current?.action : nil
         switch phase {
         case .ready:
