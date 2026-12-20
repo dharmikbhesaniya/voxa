@@ -48,8 +48,9 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(listening.decision(for: command(.hold), at: now), .wait)
         XCTAssertEqual(listening.decision(for: command(.finish), at: now), .finish)
         XCTAssertEqual(listening.decision(for: command(.hold), at: now.addingTimeInterval(1.5)), .cancel)
-        for item in [nil, command(.cancel), command(.consumed), command(.hold, sessionID: UUID()),
-                     command(.finish, requestID: UUID())] {
+        let invalid: [LiveCommand?] = [nil, command(.cancel), command(.consumed),
+                                        command(.hold, sessionID: UUID()), command(.finish, requestID: UUID())]
+        for item in invalid {
             XCTAssertEqual(listening.decision(for: item, at: now), .cancel)
         }
         let finishing = state(.finishing)
@@ -69,6 +70,7 @@ final class LiveSessionTests: XCTestCase {
     }
 
     func testFilesRoundTripExpireIndependentlyAndLeaveManualTransferUntouched() throws {
+        try store.clear()
         let manual = TransferStore(folder: store.folder)
         let item = try manual.stage("Manual", at: now)
         let result = state(.result, text: "ગુજરાતી 👋")

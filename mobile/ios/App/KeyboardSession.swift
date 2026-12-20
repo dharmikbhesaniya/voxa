@@ -122,7 +122,7 @@ final class KeyboardSession: ObservableObject {
             guard seen.insert(id).inserted else { break }
             latest = ""
             earlyFinal = nil
-            audio.recognize(hints: Array(options.phrases.keys.prefix(80))) { [weak self] text, final, error in
+            audio.recognize(hints: Array(options.phrases.keys.sorted().prefix(80)), punctuation: options.punctuation) { [weak self] text, final, error in
                 Task { @MainActor in
                     self?.receive(text, final: final, error: error, id: id)
                 }
@@ -231,11 +231,11 @@ private final class LiveAudio {
         try engine.start()
     }
 
-    func recognize(hints: [String], callback: @escaping (String?, Bool, Bool) -> Void) {
+    func recognize(hints: [String], punctuation: Bool, callback: @escaping (String?, Bool, Bool) -> Void) {
         cancel()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
-        request.addsPunctuation = true
+        request.addsPunctuation = punctuation
         request.shouldReportPartialResults = true
         request.contextualStrings = hints
         task = recognizer.recognitionTask(with: request) { result, error in

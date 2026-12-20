@@ -15,7 +15,28 @@ final class Dictation: ObservableObject {
     @Published private(set) var started = Date()
     @Published private(set) var transfer: Transfer?
     @Published var text = ""
-    @Published var locale = "en-US"
+    @Published var locale = UserDefaults.standard.string(forKey: "speechLocale") ?? "en-US" {
+        didSet { UserDefaults.standard.set(locale, forKey: "speechLocale") }
+    }
+    @Published var options = WritingPreferences.load() {
+        didSet {
+            do { try WritingPreferences.save(options) }
+            catch { message = "Writing preferences could not be saved. Check available storage." }
+        }
+    }
+
+    static let languages = Set(SFSpeechRecognizer.supportedLocales().map {
+        $0.identifier.replacingOccurrences(of: "_", with: "-")
+    }).union(["en-US", "en-IN", "hi-IN", "gu-IN"]).sorted {
+        languageName($0).localizedCaseInsensitiveCompare(languageName($1)) == .orderedAscending
+    }
+    static func languageName(_ code: String) -> String {
+        Locale.current.localizedString(forIdentifier: code) ?? code
+    }
+
+    var authorized: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized && AVAudioApplication.shared.recordPermission == .granted
+    }
     @Published private(set) var needsSettings = false
 
     private let store = TransferStore.shared
@@ -51,11 +72,12 @@ final class Dictation: ObservableObject {
             try clearTransfer()
             sessionID = id
             pipeline = speech
-            try speech.start { [weak self] transcript, isFinal, failed in
+            try speech.start(hints: Array(options.phrases.keys.sorted().prefix(80)), punctuation: options.punctuation) { [weak self] transcript, isFinal, failed in
                 Task { @MainActor in
                     guard let self, self.sessionID == id else { return }
                     if let transcript { self.text = transcript }
                     if isFinal {
+                        self.text = Writing.format(self.text, locale: self.locale, options: self.options)
                         self.end(self.text.isEmpty ? "No speech detected." : "Ready for review.")
                     } else if failed {
                         self.end("Recognition stopped. Review any partial text or try another language.")
@@ -76,9 +98,10 @@ final class Dictation: ObservableObject {
         }
     }
 
-    private func requestPermissions() {
+    func requestPermissions() {
+        guard phase == .idle else { return }
         phase = .permissions
-        message = "Allow Speech Recognition and Microphone, then tap Record again."
+        message = "Allow Speech Recognition and Microphone, then choose a recording mode."
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             guard status == .authorized else {
                 Task { @MainActor in self?.permissionsFinished(false) }
@@ -93,7 +116,7 @@ final class Dictation: ObservableObject {
     private func permissionsFinished(_ allowed: Bool) {
         phase = .idle
         needsSettings = !allowed
-        message = allowed ? "Ready. Tap Record to start." : "Allow Microphone and Speech Recognition in Settings."
+        message = allowed ? "Ready. Choose a recording mode." : "Allow Microphone and Speech Recognition in Settings."
     }
 
     func stop() {
@@ -199,7 +222,7 @@ private final class SpeechPipeline {
 
     init(recognizer: SFSpeechRecognizer) { self.recognizer = recognizer }
 
-    func start(receive: @escaping (String?, Bool, Bool) -> Void) throws {
+    func start(hints: [String], punctuation: Bool, receive: @escaping (String?, Bool, Bool) -> Void) throws {
         let audio = AVAudioSession.sharedInstance()
         try audio.setCategory(.record, mode: .measurement)
         try audio.setActive(true)
@@ -208,7 +231,8 @@ private final class SpeechPipeline {
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw Failure.noInput }
         request.requiresOnDeviceRecognition = true
-        request.addsPunctuation = true
+        request.addsPunctuation = punctuation
+        request.contextualStrings = hints
         request.shouldReportPartialResults = true
         task = recognizer.recognitionTask(with: request) { result, error in
             receive(result?.bestTranscription.formattedString, result?.isFinal == true, error != nil)

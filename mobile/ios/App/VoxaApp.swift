@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
 @main
 struct VoxaApp: App {
@@ -15,80 +16,162 @@ private struct RecorderScreen: View {
     @Environment(\.scenePhase) private var scene
     @Environment(\.openURL) private var openURL
     @StateObject private var model = Dictation()
+    @StateObject private var session = KeyboardSession()
     @FocusState private var editing: Bool
     @State private var setup = false
+    @State private var writing = false
+    @State private var consent = false
 
-    private var idle: Bool { model.phase == .idle }
+    private var idle: Bool { model.phase == .idle && session.state == nil }
     private var listening: Bool { model.phase == .listening }
     private var interrupted: String { "Recording interrupted. Start again when ready." }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    recorder
+                VStack(spacing: 16) {
+                    if let current = session.state {
+                        activeSession(current)
+                    } else {
+                        recorder
+                        keyboard
+                    }
                     transcript
-                    Button("Set up the Voxa keyboard") { setup = true }
-                        .font(.subheadline.weight(.medium))
-                        .disabled(!idle)
                 }
                 .frame(maxWidth: 620)
                 .padding()
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("Voxa")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Label("On device", systemImage: "lock.fill")
+                        .font(.caption.weight(.semibold))
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     if editing {
                         Button("Done") { editing = false }
                     } else {
-                        Label("On device", systemImage: "lock.fill")
-                            .font(.caption.weight(.semibold))
+                        Button { writing = true } label: {
+                            Label("Writing preferences", systemImage: "slider.horizontal.3")
+                        }.disabled(!idle)
                     }
                 }
             }
             .sheet(isPresented: $setup) { KeyboardGuide() }
+            .sheet(isPresented: $writing) { WritingSettings(value: $model.options) }
+            .alert("Start a two-minute session?", isPresented: $consent) {
+                Button("Start session") {
+                    guard idle, scene == .active, model.transfer == nil else { return }
+                    session.begin(locale: model.locale, options: model.options)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The microphone stays active even when you leave Voxa. Audio outside a keyboard hold is discarded. Hold the mic on the Voxa keyboard to dictate and release to insert. Come back here to stop early.")
+            }
             .onChange(of: scene, initial: true) { _, state in
-                if state == .active { model.refresh() } else { model.cancel(interrupted) }
+                if state == .active {
+                    if session.state == nil { model.refresh() }
+                } else {
+                    // Only a separately confirmed keyboard session can continue.
+                    model.cancel(interrupted)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                interrupt()
             }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
-                model.cancel(interrupted)
+                interrupt()
             }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
-                model.cancel(interrupted)
+                interrupt()
             }
             .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
                 guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else { return }
                 if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ||
                     reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
-                    model.cancel(interrupted)
+                    interrupt()
                 }
             }
         }
     }
 
-    private var recorder: some View {
+    private func interrupt() {
+        model.cancel(interrupted)
+        if session.state != nil { session.stop(interrupted) }
+    }
+
+    private func activeSession(_ current: LiveState) -> some View {
         VStack(spacing: 18) {
-            Picker("Speech language", selection: $model.locale) {
-                Text("English (US)").tag("en-US")
-                Text("English (India)").tag("en-IN")
-                Text("Hindi").tag("hi-IN")
-                Text("Gujarati").tag("gu-IN")
+            Label("Microphone active", systemImage: "mic.fill")
+                .font(.headline).foregroundStyle(.orange)
+            Text(current.expires, style: .timer)
+                .font(.system(size: 54, weight: .semibold, design: .rounded))
+                .monospacedDigit().fixedSize()
+            Text("Open Notes or Messages. Hold the globe key and choose Voxa. Hold the mic until Listening appears, speak and release.")
+                .multilineTextAlignment(.center)
+            Text("Only audio during holds goes to on-device recognition. The microphone stays active until this timer ends or you stop it.")
+                .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.white.opacity(0.82))
+            Button { session.stop() } label: {
+                Label("End session", systemImage: "stop.fill")
+                    .font(.headline).padding(.vertical, 7).frame(maxWidth: .infinity)
             }
-            .pickerStyle(.menu)
-            .disabled(!idle)
-            .tint(mint)
+            .buttonStyle(.borderedProminent).tint(mint).foregroundStyle(pine)
+        }
+        .padding(22).frame(maxWidth: .infinity).foregroundStyle(.white)
+        .background(pine.gradient, in: RoundedRectangle(cornerRadius: 24))
+    }
+
+    private var keyboard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label("Dictate in other apps", systemImage: "keyboard")
+                    .font(.headline)
+                Spacer()
+                Button("Set up") { setup = true }
+                    .font(.subheadline.weight(.semibold)).disabled(!idle)
+            }
+            Text("Start here, then hold the mic on the Voxa keyboard. Release to type at your cursor. Live sessions need keyboard Full Access.")
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button {
+                editing = false
+                if model.authorized { consent = true } else { model.requestPermissions() }
+            } label: {
+                Label("Start keyboard session", systemImage: "timer")
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent).tint(pine)
+            .disabled(!idle || model.transfer != nil)
+            if model.transfer != nil {
+                Text("Clear the pending transfer or wait for it to expire before starting a session.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if let notice = session.notice {
+                Text(notice).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .padding(18)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private var recorder: some View {
+        VStack(spacing: 14) {
+            Picker("Speech language", selection: $model.locale) {
+                ForEach(Dictation.languages, id: \.self) { code in
+                    Text(Dictation.languageName(code)).tag(code)
+                }
+            }
+            .pickerStyle(.menu).disabled(!idle).tint(mint)
             Button {
                 editing = false
                 if listening { model.stop() } else { model.prepareOrRecord() }
             } label: {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     HStack(spacing: 20) {
                         wave
                         Image(systemName: listening ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 34))
-                            .foregroundStyle(pine)
-                            .frame(width: 84, height: 84)
+                            .font(.system(size: 32)).foregroundStyle(pine)
+                            .frame(width: 78, height: 78)
                             .background(listening ? Color.orange : mint, in: Circle())
                         wave.scaleEffect(x: -1)
                     }
@@ -103,25 +186,19 @@ private struct RecorderScreen: View {
                 }
                 .font(.title3.bold())
             }
-            .buttonStyle(.plain)
-            .disabled(!idle && !listening)
-            Text(model.message)
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.white.opacity(0.86))
+            .buttonStyle(.plain).disabled(!idle && !listening)
+            Text(model.message).font(.subheadline)
+                .multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.86))
             if listening || model.phase == .finishing {
                 Button("Cancel") { model.cancel() }.tint(mint)
             } else if model.needsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                }
-                .tint(mint)
+                }.tint(mint)
             }
         }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .foregroundStyle(.white)
-        .background(pine.gradient, in: RoundedRectangle(cornerRadius: 26))
+        .padding(20).frame(maxWidth: .infinity).foregroundStyle(.white)
+        .background(pine.gradient, in: RoundedRectangle(cornerRadius: 24))
     }
 
     private var wave: some View {
@@ -141,10 +218,8 @@ private struct RecorderScreen: View {
                     .disabled(!idle || (model.text.isEmpty && model.transfer == nil))
             }
             TextEditor(text: $model.text)
-                .focused($editing)
-                .disabled(!idle || model.transfer != nil)
-                .scrollContentBackground(.hidden)
-                .frame(minHeight: 130)
+                .focused($editing).disabled(!idle || model.transfer != nil)
+                .scrollContentBackground(.hidden).frame(minHeight: 110)
                 .accessibilityLabel("Transcript")
                 .overlay(alignment: .topLeading) {
                     if model.text.isEmpty {
@@ -158,9 +233,9 @@ private struct RecorderScreen: View {
                 HStack {
                     Label("Available to keyboard", systemImage: "keyboard")
                     Spacer()
-                    Text(staged.created.addingTimeInterval(Transfer.lifetime), style: .timer).monospacedDigit().fixedSize()
-                }
-                .font(.subheadline.weight(.medium))
+                    Text(staged.created.addingTimeInterval(Transfer.lifetime), style: .timer)
+                        .monospacedDigit().fixedSize()
+                }.font(.subheadline.weight(.medium))
             } else {
                 Button {
                     editing = false
@@ -169,16 +244,14 @@ private struct RecorderScreen: View {
                     Label("Send to keyboard", systemImage: "keyboard")
                         .frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(pine)
+                .buttonStyle(.bordered).tint(.primary)
                 .disabled(!idle || model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            Text("Voxa shares only the text you send. Tap Insert on the Voxa keyboard within 90 seconds.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            Text("Review first, then tap Insert on the Voxa keyboard within 90 seconds. This option works without Full Access.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
         .padding(18)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22))
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
     }
 }
 
@@ -188,17 +261,21 @@ private struct KeyboardGuide: View {
         NavigationStack {
             List {
                 Section("Add the keyboard") {
-                    Text("In Settings, choose General → Keyboard → Keyboards → Add New Keyboard, then choose Voxa.")
-                    Text("Full Access is unnecessary. The keyboard reads only a temporary message from Voxa.")
+                    Text("In Settings, go to General → Keyboard → Keyboards → Add New Keyboard, then choose Voxa.")
+                    Text("For live sessions, tap Voxa in that list and turn on Allow Full Access. This lets the keyboard send press and release commands to the app. iOS also grants network capability. Voxa uses no network connection or clipboard.")
                 }
-                Section("Try a sentence") {
-                    Text("1. Record in Voxa and tap Stop. Review your words, then tap Send to keyboard.")
-                    Text("2. Open Notes, tap in your document and hold the globe key to select Voxa.")
-                    Text("3. Tap Insert. It can replace selected text. Voxa never sends your message automatically.")
+                Section("Hold to talk") {
+                    Text("1. Tap Start keyboard session. Grant microphone and speech permissions if asked, then tap again to confirm.")
+                    Text("2. Open Notes and tap in your document. Hold the globe key and choose Voxa.")
+                    Text("3. Hold the mic, wait for Listening, speak and release. Keep the cursor still. Slide off the mic to cancel.")
+                    Text("The mic is active for two minutes, including while Voxa is in the background. Only audio during holds goes to speech recognition. Return to Voxa to end early.")
                 }
-                Section("Privacy") {
-                    Text("Recording ends when Voxa becomes inactive. Audio stays on this device. Availability depends on your installed speech languages.")
-                    Text("Secure inputs and apps that block third-party keyboards use the system keyboard.")
+                Section("Without Full Access") {
+                    Text("Record in Voxa and tap Stop. Review your words, tap Send to keyboard, then choose Voxa in the other app and tap Insert.")
+                }
+                Section("Availability") {
+                    Text("Recording uses an installed on-device speech language. Each message can last up to 50 seconds. Secure fields, number pads and apps that block custom keyboards are unsupported.")
+                    Text("Start another session after restarting your phone or closing Voxa from the app switcher. iOS reserves the volume buttons for system controls.")
                 }
             }
             .navigationTitle("Voxa keyboard")
