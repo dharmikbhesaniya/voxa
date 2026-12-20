@@ -1,49 +1,66 @@
-# Voxa for iPhone and iPad
+# Voxa for iPhone 0.2.0
 
-This prototype has two targets. **Voxa** records up to 50 seconds in the foreground and uses Apple's on-device speech recognizer. **VoxaKeyboard** lets you type or explicitly insert a recent transcript in a supported field. Neither target needs a paid speech API. The keyboard requests no Full Access and never starts a recording.
+Use your Mac, a free Apple Account and an iPhone with iOS 18 or newer. Apple requires a signature linked to your device to install this development build. The project ZIP includes the app, its keyboard, tests and the Xcode project. There is no paid speech API. This is a test build.
 
-## Build on your Mac
+## Install from the project ZIP
 
-Use a current Xcode with the iOS 18 SDK or later, XcodeGen 2.x and an iPhone or iPad running iOS 18 or later. The project file is generated locally.
+1. Install [Xcode](https://apps.apple.com/app/xcode/id497799835) with support for your iPhone’s version of iOS. Open it once to finish installing tools. Sign in at **Xcode → Settings → Accounts**.
+2. On the Mac, expand **Voxa-iPhone-0.2.0-Xcode.zip**. Keep the entire Voxa folder together. Open **Voxa.xcodeproj** inside it. No package installation or Terminal commands are needed.
+3. In Xcode’s project navigator select the blue **Voxa** project. Under **Targets**, choose **Voxa → Signing & Capabilities**, check **Automatically manage signing** and choose your **Personal Team**. Repeat for **VoxaKeyboard** using the same team. Allow Xcode to register the identifiers if requested. The tests do not need a team.
+4. Connect your unlocked iPhone and trust the Mac if prompted. Select the **Voxa** scheme and your iPhone in the toolbar. Press **⌘R**. If requested, turn on **Settings → Privacy & Security → Developer Mode** on iPhone, restart, confirm and run again. If your iPhone asks you to verify the developer, trust only your own Apple Account under **Settings → General → VPN & Device Management**.
+5. When Voxa opens, stop the Xcode run and launch the installed app directly on your iPhone to test without the debugger. With free provisioning, expect to reconnect and press **⌘R** again after about seven days.
 
-1. Open Xcode once to finish installing tools. Add your Apple Account under Xcode → Settings → Accounts. If you use Homebrew, run `brew install xcodegen`.
-2. In the repository root, run the following commands. Replace the sample ID with a unique reverse-DNS identifier you control.
+If you downloaded the direct ZIP and checksum together, optionally verify before expanding using the following command in the download folder. The private page’s **Prepare ZIP** option already verifies this.
 
 ```sh
+shasum -a 256 -c Voxa-iPhone-0.2.0-Xcode.zip.sha256
+```
+
+### Signing help
+
+The app and keyboard each have a bundle ID. Both use the same App Group. The supplied Config.xcconfig derives a unique ID from your team, so select your team on both targets before troubleshooting. If the ID is unavailable, create a plain text file named Local.xcconfig next to Config.xcconfig. Use a unique name in place of the example.
+
+```xcconfig
+VOXA_ID = com.example.youruniquevoxa
+```
+
+Check that **Signing & Capabilities → App Groups** shows the same group for both targets, for example **group.com.example.youruniquevoxa**. Keep the keyboard bundle ID equal to the app ID followed by **.keyboard**. Use **Try Again** after Xcode registers both identifiers. An App Group is required to pass messages between the app and keyboard. [Apple’s capability table](https://developer.apple.com/help/account/reference/supported-capabilities-ios/) and [account comparison](https://developer.apple.com/support/compare-memberships/) describe current provisioning support and limits.
+
+## Try a short message in Notes
+
+1. On iPhone open **Settings → General → Keyboard → Keyboards → Add New Keyboard → Voxa**. For live dictation, tap Voxa again and turn on **Allow Full Access**. This allows writing press and release commands to the shared folder. iOS also grants network capability. The keyboard has no networking code.
+2. In Voxa, select a language and choose **Start keyboard session**. Grant Microphone and Speech Recognition access. If asked for permissions, tap **Start keyboard session** again. Review the disclosure and confirm. The orange microphone indicator stays on for the **entire two-minute session**, even in the background. Return to Voxa and tap **End session** to stop early.
+3. Switch to Notes. Place your cursor in a blank note, hold the globe key and select **Voxa**. Hold **Hold to talk**, wait for **Listening**, speak, then release. Keep the cursor in place until the text appears. Slide off the mic to cancel. With VoiceOver, activate the mic once to start and again to finish.
+4. Try “Um, meet at five, actually six” and “one apples two pears three oranges”. Tap the sliders in Voxa to change English cleanup, corrections, lists and spoken formatting, or add literal phrases and snippets in any supported language. The **Format text with Voxa** action in Apple Shortcuts applies these rules to text you supply.
+
+### Without Full Access
+
+Leave Full Access off. In Voxa, tap **Record**, speak, then tap **Stop**. Review or edit the transcript. Tap **Send to keyboard**, switch to Notes, choose Voxa and tap **Insert** within 90 seconds. Typing a message in Voxa also works to test the transfer without recording. **Clear** removes a pending transfer. Manual insertion may replace a selection.
+
+## iPhone limits
+
+- The app uses Apple’s on-device speech recognizer. Language availability depends on the device and installed assets. No server recognition fallback is enabled. If recognition fails, try English (US) first. Each utterance can last up to 50 seconds.
+- Other apps receive text through the **Voxa keyboard**. iOS does not expose a global volume-button shortcut, automatic post-restart app startup or automatic input into arbitrary fields with a different keyboard selected. For quick access, assign a Shortcut using **Open App → Voxa** to a supported iPhone’s Action button.
+- After two minutes, force-quitting, interruptions, changing audio routes or restarting the phone, open Voxa to start another session. The ordinary recorder cancels when the app loses foreground activity.
+- Password fields, number pads and apps blocking third-party keyboards are unsupported. The keyboard cancels a pending insertion when it detects a document, selection or text change. Some editors may ignore keyboard input. iOS provides no delivery confirmation, so Voxa never retries automatically.
+
+## Privacy and verification
+
+The containing app owns the microphone. During live sessions it discards buffers between requests. Release and cancellation take effect after the app receives the keyboard command. A missing hold heartbeat cancels after approximately 1.5 seconds. Voxa writes no audio files, reads no surrounding document text and never uses the system clipboard. Phrases and preferences stay on this device.
+
+Protected files in the App Group carry commands, temporary status and completed text. Live results clear after acknowledgment or a short timeout. Manual transfers expire after 90 seconds. Stale files are ignored if iOS suspends the app and cleaned up when the app next runs. The keyboard retains a unique receipt for a manual transfer to avoid repeating it.
+
+For a real-device check, try a regular sentence, cancelling with a slide, changing fields before completion and ending the session. Verify the microphone indicator goes away after ending the session. Repeat in airplane mode with a supported installed language. Under **Product → Test**, the Voxa scheme runs the session, transfer and writing tests. Simulator checks do not establish how your physical microphone or third-party apps behave.
+
+## Build from the Git repository
+
+The repository uses XcodeGen. Only these source-checkout steps require it. From the repository root on a Mac with Homebrew, run the following commands, then follow steps 3–5 above.
+
+```sh
+brew install xcodegen
 cd mobile/ios
-echo 'VOXA_ID = com.example.myuniquevoxa' > Local.xcconfig
 xcodegen generate
 open Voxa.xcodeproj
 ```
 
-3. Select the same signing team on **Voxa** and **VoxaKeyboard** under Signing & Capabilities. Check that both have the App Groups capability and the same group, e.g. `group.com.example.myuniquevoxa`. Register or enable that group for both targets if Xcode requests it. You can put `DEVELOPMENT_TEAM = YOURTEAMID` on a separate line in `Local.xcconfig` to preserve the team across regeneration.
-4. Choose the **Voxa** scheme and your connected device. Enable Developer Mode on the device if requested, then run with **⌘R**. Personal Team provisioning is temporary, so Xcode may require a reinstall after seven days.
-
-## Test it in Notes
-
-1. In Settings → General → Keyboard → Keyboards → Add New Keyboard, select **Voxa**.
-2. In the Voxa app, select a language and tap **Record**. Grant microphone and speech recognition permissions, then tap **Record** again. Try English (US) first. Locale and offline speech asset availability vary by device. An unsupported language stays unavailable without a network recognition fallback.
-3. Speak a short sentence and tap **Stop**. Edit the transcript and tap **Send to keyboard**. For a handoff-only test, type a sentence in the transcript editor without using the microphone.
-4. Switch to Notes, place the cursor in a test document, hold the globe key and select **Voxa**. Tap **Insert** within 90 seconds. This may replace the current selection. Check the text before sending anything.
-5. The keyboard also supports ordinary English typing, shift, numbers, symbols, space, delete and return. Use the globe key to switch back.
-
-## Data and limits
-
-- Audio goes to `SFSpeechAudioBufferRecognitionRequest` with `requiresOnDeviceRecognition` enabled. Voxa creates no audio file. Losing foreground activity or receiving an audio interruption cancels recording.
-- Only an explicit **Send to keyboard** writes one protected JSON file to the shared App Group. The parent directory is excluded from backup. The keyboard rejects expired data, even while iOS suspends the containing app. The containing app removes expired data when it can next run, or immediately when you tap **Clear**. The app's editable text remains in memory until cleared, replaced or terminated.
-- The keyboard uses a local receipt containing only a UUID to suppress accidental repeated insertion. The app cannot acknowledge delivery because the keyboard has read-only group access. A ready timer in the app means the transfer window is open. If a destination ignored the attempt, review the field first, then send the text again from the app after expiration or clear it and make a new transfer.
-- Protected fields, phone and number pads and apps blocking third-party keyboards are outside this test. The keyboard never reads the surrounding document or uses the system clipboard.
-- This build exercises the explicit app-to-keyboard path. In-keyboard microphone capture, background recording, App Intents, model downloads and synchronization are outside this prototype.
-
-## Verification
-
-In Xcode choose the Voxa scheme and run **Product → Test**. The logic tests cover time bounds, Unicode size limits, replacement, cleanup and corruption. A simulator compile can also run from this directory after generating the project.
-
-```sh
-xcodebuild -project Voxa.xcodeproj -scheme Voxa \
-  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
-```
-
-On a physical device check airplane mode with an installed language, denied permissions, an interrupted recording, cancel, stale handoffs after 90 seconds and repeated insertion attempts. Check that normal typing and keyboard switching still work with no pending transcript. Keep a harmless clipboard marker to verify it remains unchanged.
-
-The Linux development workspace allows syntax and configuration checks. A Mac build, XCTest execution and real-device permission and keyboard tests remain necessary.
+The GitHub Actions workflow compiles both targets for ARM64 without personal credentials, checks the packaged identifiers, runs the simulator tests and produces the ready-to-open project. The unsigned binary archive is for inspection. Xcode signs and installs the app on your iPhone.

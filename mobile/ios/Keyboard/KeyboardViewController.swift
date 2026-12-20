@@ -104,7 +104,7 @@ final class KeyboardViewController: UIInputViewController {
         width.priority = .defaultHigh
         width.isActive = true
         globe.accessibilityLabel = "Next keyboard"
-        globe.addTarget(self, action: #selector(abandonHold), for: .touchDown)
+        globe.addTarget(self, action: #selector(switchingKeyboard), for: .touchDown)
         globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
         renderKeys()
     }
@@ -305,6 +305,10 @@ final class KeyboardViewController: UIInputViewController {
         pending = hold
         mic.isHidden = true
         state.text = "Finishing…  •  Keep the cursor here"
+    }
+
+    @objc private func switchingKeyboard() {
+        cancelHold()
     }
 
     @objc private func abandonHold() {

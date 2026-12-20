@@ -40,10 +40,18 @@ jobs:
       - name: Compile for iPhone without signing credentials
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/Install/Voxa"
           xcodebuild -quiet -project Voxa.xcodeproj -scheme Voxa -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Build" \
             CODE_SIGNING_ALLOWED=NO build
           app="$RUNNER_TEMP/Build/Build/Products/Release-iphoneos/Voxa.app"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          keyboard="$app/PlugIns/VoxaKeyboard.appex"
+          test "$bundle" = 'io.github.dharmikbhesaniya.voxa.ios.t'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$keyboard/Info.plist")" = "$bundle.keyboard"
+          for info in "$app/Info.plist" "$keyboard/Info.plist"; do
+            test "$(/usr/libexec/PlistBuddy -c 'Print :VoxaAppGroup' "$info")" = "group.$bundle"
+          done
           test -x "$app/Voxa"
           test -x "$app/PlugIns/VoxaKeyboard.appex/VoxaKeyboard"
           lipo "$app/Voxa" -verify_arch arm64

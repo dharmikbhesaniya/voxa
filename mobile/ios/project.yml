@@ -1,4 +1,5 @@
 name: Voxa
+fileGroups: [Config.xcconfig, Voxa.entitlements]
 options:
   deploymentTarget:
     iOS: "18.0"

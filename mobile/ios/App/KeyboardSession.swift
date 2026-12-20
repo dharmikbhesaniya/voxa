@@ -113,6 +113,10 @@ final class KeyboardSession: ObservableObject {
             return
         }
         let elapsed = changed.duration(to: now)
+        if current.phase == .listening && elapsed >= .seconds(50) {
+            fail("50-second limit. Try a shorter message.")
+            return
+        }
         let command = store.readCommand()
         switch current.decision(for: command) {
         case .stop:
@@ -144,9 +148,6 @@ final class KeyboardSession: ObservableObject {
         }
 
         switch current.phase {
-        case .listening where elapsed >= .seconds(50):
-            fail("50-second limit. Try a shorter message.")
-            return
         case .finishing where elapsed >= .seconds(8):
             fail("Timed out. Try again.")
             return

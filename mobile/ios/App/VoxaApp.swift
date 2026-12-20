@@ -68,7 +68,7 @@ private struct RecorderScreen: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("The microphone stays active even when you leave Voxa. Audio outside a keyboard hold is discarded. Hold the mic on the Voxa keyboard to dictate and release to insert. Come back here to stop early.")
+                Text("The microphone stays active even when you leave Voxa. Voxa transcribes while a hold is active. There can be a short delay when you release. Hold the mic on the Voxa keyboard to dictate and release to insert. Come back here to stop early.")
             }
             .onChange(of: scene, initial: true) { _, state in
                 if state == .active {
@@ -111,7 +111,7 @@ private struct RecorderScreen: View {
                 .monospacedDigit().fixedSize()
             Text("Open Notes or Messages. Hold the globe key and choose Voxa. Hold the mic until Listening appears, speak and release.")
                 .multilineTextAlignment(.center)
-            Text("Only audio during holds goes to on-device recognition. The microphone stays active until this timer ends or you stop it.")
+            Text("Voxa stops transcribing when it receives your release. The microphone stays active until this timer ends or you stop it.")
                 .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.white.opacity(0.82))
             Button { session.stop() } label: {
                 Label("End session", systemImage: "stop.fill")
@@ -268,7 +268,7 @@ private struct KeyboardGuide: View {
                     Text("1. Tap Start keyboard session. Grant microphone and speech permissions if asked, then tap again to confirm.")
                     Text("2. Open Notes and tap in your document. Hold the globe key and choose Voxa.")
                     Text("3. Hold the mic, wait for Listening, speak and release. Keep the cursor still. Slide off the mic to cancel.")
-                    Text("The mic is active for two minutes, including while Voxa is in the background. Only audio during holds goes to speech recognition. Return to Voxa to end early.")
+                    Text("The mic is active for two minutes, including while Voxa is in the background. Release ends transcription after a short delay. If the keyboard disconnects, Voxa times out the hold. Return to Voxa to end early.")
                 }
                 Section("Without Full Access") {
                     Text("Record in Voxa and tap Stop. Review your words, tap Send to keyboard, then choose Voxa in the other app and tap Insert.")
