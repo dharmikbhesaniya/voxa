@@ -1,4 +1,10 @@
-import { macKeys, volumeKeys } from './shortcut.mjs';
+import {
+  formatCustomShortcut,
+  MAC_KEY_CODES,
+  macKeys,
+  normalizeCustomShortcut,
+  volumeKeys,
+} from './shortcut.mjs';
 
 // All user-provided values go through textContent or native control properties.
 function element(tag, text = '', className = '') {
@@ -169,7 +175,7 @@ export function renderSettings(container, api) {
   );
 
   const shortcuts = section('shortcuts', 'Shortcuts and insertion', 'keyboard');
-  let refreshLogin;
+  let refreshLogin, cleanupShortcuts;
   if (mac || windows) {
     // The OS owns this option. Opening settings never re-registers a disabled item.
     const launch = element('input');
@@ -206,103 +212,414 @@ export function renderSettings(container, api) {
     refreshLogin();
   }
   if (mac) {
-    const hold = preference(shortcuts, 'macKey', 'Hold key', '', macKeys, async (value, prior) => {
-      settings.macKey = value;
-      if (!(await api.save())) settings.macKey = prior;
-      api.refreshMac();
-      describeHold();
-    });
-    function describeHold() {
-      hold.hint.textContent = Object.hasOwn(volumeKeys, settings.macKey)
-        ? 'Hold for half a second in a text field. macOS can still change volume. If the key is unavailable, choose Fn or Right Option.'
-        : settings.macKey === 'RightOption'
-          ? 'Hold Right Option alone for half a second. Release after speaking.'
-          : 'Set the Globe key to Do Nothing in System Settings → Keyboard. Hold Fn alone to speak.';
-    }
-    describeHold();
-    preference(
+    const macOptions = { ...macKeys, Custom: 'Custom…', Off: 'Off' };
+    const macActiveLabel = () =>
+      settings.macKey === 'Custom'
+        ? settings.macCustomShortcut?.label || 'your custom shortcut'
+        : macKeys[settings.macKey] || settings.macKey;
+    const macShortcut = preference(
       shortcuts,
-      'macFn',
-      'Dictate in other apps',
-      api.macHints[system.macStatus],
-      null,
-      api.configureMac,
-    );
-  }
-  async function rebind(field, value) {
-    const previous = settings[field];
-    settings[field] = value;
-    if (!(await api.save())) {
-      settings[field] = previous;
-      return;
-    }
-    await api.bind();
-    updateKeys();
-  }
-  const keys = Object.fromEntries(['F6', 'F7', 'F8', 'F9', 'F10', 'F11'].map((key) => [key, key]));
-  if (windows) Object.assign(keys, volumeKeys);
-  if (mac || windows) keys.Off = 'Off';
-  const key = preference(shortcuts, 'key', mac ? 'Hands-free key' : 'Talk key', '', keys, (value) =>
-    rebind('key', value),
-  );
-  let selection;
-  if (windows) {
-    const insert = preference(
-      shortcuts,
-      'paste',
-      'Insert into active app',
-      'Type a single line directly at the original cursor. Leave off to review in Voxa first.',
-      null,
+      'macKey',
+      'Shortcut key',
+      '',
+      macOptions,
       async (value, prior) => {
-        settings.paste = value;
-        if (!(await api.save())) settings.paste = prior;
-        fallback.input.disabled = !settings.paste;
+        stopRecording();
+        settings.macKey = value;
+        if (!(await api.save())) settings.macKey = prior;
+        api.refreshMac();
+        describeMacKey();
+        syncCustomRow();
+        syncHandsFree();
       },
     );
-    const fallback = preference(
+
+    const recorderWrap = element('div', '', 'shortcut-recorder');
+    const badge = element('kbd', '', 'shortcut-badge');
+    const recordBtn = element('button', 'Record', 'btn');
+    recordBtn.type = 'button';
+    const cancelBtn = element('button', 'Cancel', 'btn flat');
+    cancelBtn.type = 'button';
+    cancelBtn.hidden = true;
+    recorderWrap.append(badge, recordBtn, cancelBtn);
+    const customRow = row(shortcuts, 'Custom shortcut', '', recorderWrap);
+
+    let recording = false;
+    let pollTimer = null;
+    let peakMods = null;
+    let peakModCode = null;
+    let sawMod = false;
+    let sawMultipleMods = false;
+    let modCountAt = 0;
+
+    function resetBadge() {
+      badge.classList.remove('listening');
+      badge.textContent = settings.macCustomShortcut?.label || 'Not set';
+    }
+    function syncCustomRow() {
+      customRow.line.hidden = settings.macKey !== 'Custom';
+      if (!recording) {
+        resetBadge();
+        customRow.hint.textContent = settings.macCustomShortcut
+          ? 'Click Record and press a key combination to replace it. Press Esc to cancel.'
+          : 'Click Record and press a modifier combo (like Fn + Option), an F-key, or Modifier + Key.';
+      }
+    }
+    function stopRecording() {
+      if (!recording) return;
+      recording = false;
+      clearInterval(pollTimer);
+      pollTimer = null;
+      window.removeEventListener('keydown', onRecordKey, true);
+      window.removeEventListener('keyup', onRecordKeyUp, true);
+      api.pauseMac(false).catch(() => {});
+      recordBtn.hidden = false;
+      cancelBtn.hidden = true;
+      macShortcut.input.disabled = false;
+      resetBadge();
+      syncCustomRow();
+    }
+    async function saveCustom(next) {
+      const normalized = normalizeCustomShortcut(next);
+      if (!normalized) return;
+      stopRecording();
+      const prior = settings.macCustomShortcut;
+      settings.macCustomShortcut = normalized;
+      if (!(await api.save())) {
+        settings.macCustomShortcut = prior;
+        return;
+      }
+      api.refreshMac();
+      describeMacKey();
+      syncCustomRow();
+      syncHandsFree();
+      toast('Shortcut set to ' + normalized.label);
+    }
+    function emptyMods() {
+      return { fn: false, ctrl: false, option: false, shift: false, cmd: false };
+    }
+    function mergeMods(target, source) {
+      let count = 0;
+      for (const k of ['fn', 'ctrl', 'option', 'shift', 'cmd']) {
+        if (source?.[k]) target[k] = true;
+        if (target[k]) count++;
+      }
+      return count;
+    }
+    function updatePreview(mods, extra = '…') {
+      const text = formatCustomShortcut(mods);
+      badge.textContent = text ? (extra ? text + ' + ' + extra : text) : 'Press keys…';
+    }
+    function commitModifierOnly() {
+      if (!sawMod) return;
+      if (!sawMultipleMods && peakModCode && MAC_KEY_CODES[peakModCode]) {
+        const info = MAC_KEY_CODES[peakModCode];
+        saveCustom({ label: info.label, modifiers: { ...peakMods }, keyCode: info.code });
+        return;
+      }
+      const label = formatCustomShortcut(peakMods);
+      if (label) saveCustom({ label, modifiers: { ...peakMods }, keyCode: null });
+    }
+    async function pollMods() {
+      if (!recording) return;
+      if (!recorderWrap.isConnected) return stopRecording();
+      try {
+        const live = await api.readMacModifiers();
+        if (!recording) return;
+        const activeCount = Object.values(live).filter(Boolean).length;
+        if (activeCount > 0) {
+          sawMod = true;
+          if (activeCount > 1) sawMultipleMods = true;
+          const total = mergeMods(peakMods, live);
+          if (total > 1) sawMultipleMods = true;
+          modCountAt = activeCount;
+          updatePreview(peakMods);
+        } else if (sawMod && modCountAt > 0) {
+          modCountAt = 0;
+          commitModifierOnly();
+        }
+      } catch {
+        // Ignore transient IPC read errors while recording.
+      }
+    }
+    function onRecordKeyUp(event) {
+      if (!recording) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    async function onRecordKey(event) {
+      if (!recording) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      const mods = {
+        fn: !!peakMods?.fn,
+        ctrl: event.ctrlKey,
+        option: event.altKey,
+        shift: event.shiftKey,
+        cmd: event.metaKey,
+      };
+      if (
+        event.code === 'Escape' &&
+        !mods.fn &&
+        !mods.ctrl &&
+        !mods.option &&
+        !mods.shift &&
+        !mods.cmd
+      ) {
+        stopRecording();
+        return;
+      }
+      const info = MAC_KEY_CODES[event.code];
+      if (!info) return;
+      if (info.mod) {
+        sawMod = true;
+        peakMods[info.mod] = true;
+        const count = Object.values(peakMods).filter(Boolean).length;
+        if (count === 1 && !sawMultipleMods && !peakModCode) peakModCode = event.code;
+        else if (count > 1) {
+          sawMultipleMods = true;
+          peakModCode = null;
+        }
+        modCountAt = Math.max(modCountAt, count);
+        updatePreview(peakMods);
+        return;
+      }
+      // Pull live native flags so Fn + Key works even when Chromium omits Fn.
+      try {
+        const live = await api.readMacModifiers();
+        if (!recording) return;
+        mergeMods(mods, live);
+      } catch {
+        // Proceed with DOM modifier state.
+      }
+      const hasMod = Object.values(mods).some(Boolean);
+      if (!hasMod && !info.fKey) {
+        customRow.hint.textContent =
+          'Add a modifier (Fn, Ctrl, Option, Shift, or Command) with that key, or press an F-key.';
+        return;
+      }
+      const label = formatCustomShortcut(mods, info.label);
+      saveCustom({ label, modifiers: mods, keyCode: info.code });
+    }
+    async function startRecording() {
+      if (recording) return;
+      recording = true;
+      peakMods = emptyMods();
+      peakModCode = null;
+      sawMod = false;
+      sawMultipleMods = false;
+      modCountAt = 0;
+      recordBtn.hidden = true;
+      cancelBtn.hidden = false;
+      macShortcut.input.disabled = true;
+      badge.classList.add('listening');
+      badge.textContent = 'Press keys…';
+      customRow.hint.textContent =
+        'Hold a modifier combo and release, or press Modifier + Key. Esc cancels.';
+      await api.pauseMac(true).catch(() => {});
+      if (!recording) return;
+      window.addEventListener('keydown', onRecordKey, true);
+      window.addEventListener('keyup', onRecordKeyUp, true);
+      pollTimer = setInterval(pollMods, 35);
+    }
+    recordBtn.onclick = startRecording;
+    cancelBtn.onclick = stopRecording;
+    cleanupShortcuts = stopRecording;
+
+    const handsFree = preference(
       shortcuts,
-      'clipboardFallback',
-      'Allow clipboard fallback',
-      'Use paste for multiline text, long passages and selection edits. Clipboard managers may retain a copy.',
-    );
-    fallback.input.disabled = !insert.input.checked;
-    selection = preference(
-      shortcuts,
-      'selection',
-      'Voice commands for selected text',
+      'macHandsFree',
+      'Hands-free mode',
       '',
       null,
-      (value) => rebind('selection', value),
+      async (value, prior) => {
+        settings.macHandsFree = value;
+        if (!(await api.save())) settings.macHandsFree = prior;
+        api.refreshMac();
+        describeMacKey();
+        syncHandsFree();
+      },
     );
-  }
-  function updateKeys() {
-    const volume = Object.hasOwn(volumeKeys, settings.key);
-    key.hint.textContent =
-      settings.key === 'Off'
-        ? 'The global talk key is off. You can still use the microphone button.'
-        : !system.connected
-          ? 'Global shortcut unavailable. Choose another key or use the microphone button.'
-          : windows
-            ? volume
-              ? 'Hold in a text field for half a second to speak. Release to finish. A quick tap adjusts volume.'
-              : 'Hold to dictate. Double-tap for hands-free recording and tap again to stop.'
-            : mac
-              ? 'Press once to start and again to stop in Voxa. Use your hold key for direct insertion.'
-              : 'Press once to record and again to stop. Use Copy to transfer your text.';
-    if (selection) {
-      selection.input.disabled = volume || settings.key === 'Off';
-      selection.hint.textContent = selection.input.disabled
-        ? 'Choose a function key to enable selection commands.'
-        : settings.selection && !system.commandKey
-          ? 'Command shortcut unavailable. Choose another talk key.'
-          : 'Select text and press Ctrl + Shift + ' +
-            settings.key +
-            ' to read the selection and record an instruction. Press ' +
-            settings.key +
-            ' to stop.';
+    function syncHandsFree() {
+      const volume = Object.hasOwn(volumeKeys, settings.macKey);
+      const off = settings.macKey === 'Off';
+      const unsetCustom = settings.macKey === 'Custom' && !settings.macCustomShortcut;
+      handsFree.input.disabled = volume || off || unsetCustom;
+      handsFree.input.checked = settings.macHandsFree !== false && !volume;
+      const label = macActiveLabel();
+      handsFree.hint.textContent = volume
+        ? 'Hands-free double-tap is unavailable for volume keys.'
+        : off
+          ? 'Choose a shortcut key to enable double-tap hands-free recording.'
+          : unsetCustom
+            ? 'Record a custom shortcut first.'
+            : settings.macHandsFree !== false
+              ? 'Double-tap ' + label + ' to lock hands-free recording, then tap again to stop.'
+              : 'Off. Hold ' + label + ' to dictate and release to finish.';
     }
+    function describeMacKey() {
+      const hf = settings.macHandsFree !== false;
+      macShortcut.hint.textContent =
+        settings.macKey === 'Off'
+          ? 'The global shortcut is off. You can still use the microphone button.'
+          : Object.hasOwn(volumeKeys, settings.macKey)
+            ? 'Hold for half a second in a text field and release to finish. macOS can still change volume.'
+            : settings.macKey === 'Custom'
+              ? settings.macCustomShortcut
+                ? hf
+                  ? 'Hold ' +
+                    settings.macCustomShortcut.label +
+                    ' to record, or double-tap for hands-free.'
+                  : 'Hold ' + settings.macCustomShortcut.label + ' to record and release to finish.'
+                : 'Choose Custom shortcut below to record any key combination.'
+              : settings.macKey === 'FnOption'
+                ? hf
+                  ? 'Hold Fn + Option to record and release. Double-tap for hands-free. Set the Globe key to Do Nothing in System Settings → Keyboard.'
+                  : 'Hold Fn + Option to record and release. Set the Globe key to Do Nothing in System Settings → Keyboard.'
+                : settings.macKey === 'RightOption'
+                  ? hf
+                    ? 'Hold Right Option for half a second to record and release. Double-tap for hands-free.'
+                    : 'Hold Right Option for half a second to record and release.'
+                  : hf
+                    ? 'Hold Fn to record and release. Double-tap Fn for hands-free. Set the Globe key to Do Nothing in System Settings → Keyboard.'
+                    : 'Hold Fn to record and release. Set the Globe key to Do Nothing in System Settings → Keyboard.';
+    }
+    describeMacKey();
+    syncCustomRow();
+    syncHandsFree();
+    preference(shortcuts, 'macFn', 'Dictate in other apps', api.macInsertHint(), null, api.configureMac);
+    const pasteMode = preference(
+      shortcuts,
+      'macPasteMode',
+      'Paste method',
+      'Smart uses direct Accessibility insertion in native apps and safe Cmd + V with clipboard restore in Electron/web apps like Antigravity IDE, VS Code, and Chrome.',
+      {
+        smart: 'Smart (Direct + Paste)',
+        paste: 'Always paste (Cmd + V)',
+        direct: 'Direct only (no clipboard)',
+      },
+      async (value, prior) => {
+        settings.macPasteMode = value;
+        if (!(await api.save())) settings.macPasteMode = prior;
+        syncPasteControls();
+      },
+    );
+    const restoreClip = preference(
+      shortcuts,
+      'macRestoreClipboard',
+      'Restore clipboard after paste',
+      'Put your previous clipboard content back after inserting dictated text.',
+      null,
+      async (value, prior) => {
+        settings.macRestoreClipboard = value;
+        if (!(await api.save())) settings.macRestoreClipboard = prior;
+        syncPasteControls();
+      },
+    );
+    const pasteDelay = preference(
+      shortcuts,
+      'macPasteDelay',
+      'Clipboard restore delay',
+      'Increase if slower apps occasionally paste your previous clipboard item.',
+      {
+        250: '250 ms',
+        350: '350 ms (default)',
+        500: '500 ms',
+        1000: '1000 ms',
+      },
+      async (value, prior) => {
+        settings.macPasteDelay = Number(value);
+        if (!(await api.save())) settings.macPasteDelay = prior;
+      },
+    );
+    function syncPasteControls() {
+      const directOnly = settings.macPasteMode === 'direct';
+      restoreClip.input.disabled = directOnly;
+      pasteDelay.input.disabled = directOnly || settings.macRestoreClipboard === false;
+      pasteDelay.input.value = String(settings.macPasteDelay || 350);
+      pasteMode.input.value = settings.macPasteMode || 'smart';
+    }
+    syncPasteControls();
   }
-  updateKeys();
+  preference(
+    shortcuts,
+    'soundCues',
+    'Sound feedback',
+    'Play subtle tones when dictation starts, stops, and finishes inserting.',
+  );
+  let selection;
+  if (!mac) {
+    async function rebind(field, value) {
+      const previous = settings[field];
+      settings[field] = value;
+      if (!(await api.save())) {
+        settings[field] = previous;
+        return;
+      }
+      await api.bind();
+      updateKeys();
+    }
+    const keys = Object.fromEntries(['F6', 'F7', 'F8', 'F9', 'F10', 'F11'].map((key) => [key, key]));
+    if (windows) Object.assign(keys, volumeKeys);
+    if (windows) keys.Off = 'Off';
+    const key = preference(shortcuts, 'key', 'Talk key', '', keys, (value) => rebind('key', value));
+    if (windows) {
+      const insert = preference(
+        shortcuts,
+        'paste',
+        'Insert into active app',
+        'Type a single line directly at the original cursor. Leave off to review in Voxa first.',
+        null,
+        async (value, prior) => {
+          settings.paste = value;
+          if (!(await api.save())) settings.paste = prior;
+          fallback.input.disabled = !settings.paste;
+        },
+      );
+      const fallback = preference(
+        shortcuts,
+        'clipboardFallback',
+        'Allow clipboard fallback',
+        'Use paste for multiline text, long passages and selection edits. Clipboard managers may retain a copy.',
+      );
+      fallback.input.disabled = !insert.input.checked;
+      selection = preference(
+        shortcuts,
+        'selection',
+        'Voice commands for selected text',
+        '',
+        null,
+        (value) => rebind('selection', value),
+      );
+    }
+    function updateKeys() {
+      const volume = Object.hasOwn(volumeKeys, settings.key);
+      key.hint.textContent =
+        settings.key === 'Off'
+          ? 'The global talk key is off. You can still use the microphone button.'
+          : !system.connected
+            ? 'Global shortcut unavailable. Choose another key or use the microphone button.'
+            : windows
+              ? volume
+                ? 'Hold in a text field for half a second to speak. Release to finish. A quick tap adjusts volume.'
+                : 'Hold to dictate. Double-tap for hands-free recording and tap again to stop.'
+              : 'Press once to record and again to stop. Use Copy to transfer your text.';
+      if (selection) {
+        selection.input.disabled = volume || settings.key === 'Off';
+        selection.hint.textContent = selection.input.disabled
+          ? 'Choose a function key to enable selection commands.'
+          : settings.selection && !system.commandKey
+            ? 'Command shortcut unavailable. Choose another talk key.'
+            : 'Select text and press Ctrl + Shift + ' +
+              settings.key +
+              ' to read the selection and record an instruction. Press ' +
+              settings.key +
+              ' to stop.';
+      }
+    }
+    updateKeys();
+  }
 
   const writing = section('writing', 'Writing preferences', 'wand-sparkles');
   for (const [prop, label, description] of [
@@ -535,5 +852,5 @@ export function renderSettings(container, api) {
       : 'Remove notes, history, preferences and vocabulary. Downloaded models stay on this computer.',
     button('Reset Voxa', api.reset, 'danger'),
   );
-  return refreshLogin;
+  return { refreshLogin, cleanup: cleanupShortcuts };
 }

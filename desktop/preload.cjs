@@ -30,6 +30,8 @@ if (location.pathname === '/badge.html') {
     'setupMac',
     'ignoreMac',
     'insertMac',
+    'pauseMac',
+    'readMacModifiers',
     'selection',
     'copy',
     'mic',

@@ -129,6 +129,88 @@ test('Fn uses only the modifier flags and distinguishes chords from releases', (
   clean();
 });
 
+test('FnOption requires both Fn and Option and distinguishes chords from releases', () => {
+  const { state, bridge, clean } = fixture();
+  const fn = 1 << 23;
+  const option = 1 << 19;
+  state.flags = fn;
+  assert.equal(bridge.keyState('FnOption'), 'up');
+  state.flags = option;
+  assert.equal(bridge.keyState('FnOption'), 'up');
+  state.flags = fn | option;
+  assert.equal(bridge.keyState('FnOption'), 'down');
+  for (const modifier of [1 << 17, 1 << 18, 1 << 20]) {
+    state.flags = fn | option | modifier;
+    assert.equal(bridge.keyState('FnOption'), 'blocked');
+  }
+  state.flags = option;
+  assert.equal(bridge.keyState('FnOption'), 'up');
+  state.flags = 0;
+  assert.equal(bridge.keyState('FnOption'), 'up');
+  assert.deepEqual(state.keyQueries, []);
+  clean();
+});
+
+test('Custom shortcuts support modifier-only combos, Modifier+Key, F-keys and reject invalid input', () => {
+  const { state, bridge, clean } = fixture();
+  const fn = 1 << 23;
+  const ctrl = 1 << 18;
+  const option = 1 << 19;
+  const shift = 1 << 17;
+  const cmd = 1 << 20;
+
+  // Modifier-only combo: Ctrl + Option
+  const modOnly = { label: 'Ctrl + Option', modifiers: { ctrl: true, option: true }, keyCode: null };
+  state.flags = ctrl;
+  assert.equal(bridge.keyState('Custom', modOnly), 'up');
+  state.flags = ctrl | option;
+  assert.equal(bridge.keyState('Custom', modOnly), 'down');
+  state.flags = ctrl | option | shift;
+  assert.equal(bridge.keyState('Custom', modOnly), 'blocked');
+
+  // Modifier + regular key: Option + Space (0x31)
+  const modKey = { label: 'Option + Space', modifiers: { option: true }, keyCode: 0x31 };
+  state.flags = option;
+  state.physicalKey = null;
+  assert.equal(bridge.keyState('Custom', modKey), 'up');
+  state.physicalKey = 0x31;
+  state.flags = 0;
+  assert.equal(bridge.keyState('Custom', modKey), 'up');
+  state.flags = option;
+  assert.equal(bridge.keyState('Custom', modKey), 'down');
+  state.flags = option | cmd;
+  assert.equal(bridge.keyState('Custom', modKey), 'blocked');
+
+  // F-key (F8 = 0x64) allows passive Fn flag from media-key row
+  const f8 = { label: 'F8', modifiers: {}, keyCode: 0x64 };
+  state.physicalKey = 0x64;
+  state.flags = fn;
+  assert.equal(bridge.keyState('Custom', f8), 'down');
+  state.flags = fn | cmd;
+  assert.equal(bridge.keyState('Custom', f8), 'blocked');
+
+  // readModifiers exposes live flags cleanly
+  state.flags = fn | option;
+  assert.deepEqual(bridge.readModifiers(), {
+    fn: true,
+    ctrl: false,
+    option: true,
+    shift: false,
+    cmd: false,
+  });
+
+  // Invalid custom specs fail closed
+  for (const bad of [
+    null,
+    {},
+    { modifiers: {}, keyCode: null },
+    { modifiers: { ctrl: true }, keyCode: 999 },
+  ]) {
+    assert.equal(bridge.keyState('Custom', bad), 'up');
+  }
+  clean();
+});
+
 test('only query the chosen physical key, while honoring other modifiers', () => {
   const { state, bridge, clean } = fixture();
   for (const [name, code] of [
@@ -257,7 +339,7 @@ test(
   { skip: process.platform !== 'darwin' },
   () => {
     const bridge = createMacAccess();
-    for (const name of ['Fn', 'RightOption', 'VolumeUp', 'VolumeDown']) {
+    for (const name of ['Fn', 'FnOption', 'RightOption', 'VolumeUp', 'VolumeDown']) {
       assert.ok(['up', 'down', 'blocked'].includes(bridge.keyState(name)));
     }
     bridge.close();

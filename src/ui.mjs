@@ -84,6 +84,48 @@ export function para(text) {
 export function ask(message) {
   return dialog('Confirm change', [para(message)], 'Continue');
 }
+let cueContext;
+export function playCue(kind) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    cueContext ??= new AudioCtx();
+    if (cueContext.state === 'suspended') cueContext.resume().catch(() => {});
+    const now = cueContext.currentTime;
+    const osc = cueContext.createOscillator();
+    const gain = cueContext.createGain();
+    osc.type = 'sine';
+    if (kind === 'start') {
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(680, now + 0.08);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.055, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    } else if (kind === 'stop') {
+      osc.frequency.setValueAtTime(600, now);
+      osc.frequency.exponentialRampToValueAtTime(450, now + 0.075);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.045, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    } else if (kind === 'done') {
+      osc.frequency.setValueAtTime(780, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.035, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    } else {
+      osc.frequency.setValueAtTime(320, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.045, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    }
+    osc.connect(gain);
+    gain.connect(cueContext.destination);
+    osc.start(now);
+    osc.stop(now + 0.13);
+  } catch {
+    // Audio feedback is optional.
+  }
+}
 export function field(label, type, value = '', limit = 4000) {
   const group = document.createElement('label'),
     input = document.createElement(type);

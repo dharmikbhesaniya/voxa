@@ -2,10 +2,56 @@
 
 const { randomUUID } = require('node:crypto');
 
-const HOLD_MS = { Fn: 60, RightOption: 450, VolumeUp: 450, VolumeDown: 450 };
+const HOLD_MS = {
+  Fn: 260,
+  FnOption: 260,
+  RightOption: 450,
+  VolumeUp: 450,
+  VolumeDown: 450,
+  Custom: 260,
+};
+const DOUBLE_TAP_MS = 390;
+const TAP_KEYS = new Set(['Fn', 'FnOption', 'RightOption', 'Custom']);
+const MOD_IDS = ['fn', 'ctrl', 'option', 'shift', 'cmd'];
 
-// Only a physical hold can issue a single-use insertion token. The renderer
-// never gets an AX handle and cannot choose a process or synthesize shortcuts.
+function sanitizeCustom(custom) {
+  if (!custom || typeof custom !== 'object' || !custom.modifiers || typeof custom.modifiers !== 'object')
+    return null;
+  const modifiers = {};
+  let hasMod = false;
+  for (const id of MOD_IDS) {
+    modifiers[id] = custom.modifiers[id] === true;
+    if (modifiers[id]) hasMod = true;
+  }
+  const keyCode =
+    custom.keyCode === null || custom.keyCode === undefined
+      ? null
+      : Number.isInteger(custom.keyCode) && custom.keyCode >= 0 && custom.keyCode <= 127
+        ? custom.keyCode
+        : -1;
+  if (keyCode === -1 || (!hasMod && keyCode === null)) return null;
+  return {
+    label: typeof custom.label === 'string' ? custom.label.trim().slice(0, 80) : '',
+    modifiers,
+    keyCode,
+  };
+}
+
+function sameCustom(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.keyCode === b.keyCode &&
+    a.label === b.label &&
+    MOD_IDS.every((id) => a.modifiers[id] === b.modifiers[id])
+  );
+}
+
+const CHROMIUM_APPS =
+  /^(?:electron|antigravity|visual studio code|code|cursor|google chrome|arc|brave browser|microsoft edge|slack|discord|notion|obsidian|figma|linear)/i;
+
+// Only a physical hold or double-tap can issue a single-use insertion token.
+// The renderer never gets an AX handle and cannot choose a process or synthesize shortcuts.
 function createMacDictation({
   access = () => require('./mac-access.cjs').createMacAccess(),
   permission,
@@ -16,18 +62,24 @@ function createMacDictation({
   clear = clearInterval,
   now = () => performance.now(),
 }) {
-  let native, timer, check, active, token, target, pressedAt;
+  let native, timer, check, active, token, target, pressedAt, tapDeadline;
   let status = 'off',
     key = 'Fn',
+    customShortcut = null,
     enabled = false,
+    insertEnabled = true,
+    handsFreeEnabled = true,
     paused = false,
+    mode = 'idle',
     awaitingRelease = false,
     held = false;
 
   function finish() {
     active = false;
+    mode = 'idle';
     awaitingRelease = false;
     token = undefined;
+    tapDeadline = undefined;
     if (target) native.release(target);
     target = undefined;
   }
@@ -35,7 +87,7 @@ function createMacDictation({
     if (active) shortcut('cancel');
     finish();
     clear(timer);
-    timer = pressedAt = undefined;
+    timer = pressedAt = tapDeadline = undefined;
   }
   function report(next) {
     if (status !== next) statusChanged(next);
@@ -47,10 +99,13 @@ function createMacDictation({
     check = undefined;
     return report('error');
   }
+  function readKey() {
+    return key === 'Custom' ? native.keyState('Custom', customShortcut) : native.keyState(key);
+  }
   function refresh() {
     if (!enabled || paused) return status;
     try {
-      const reason = permission();
+      const reason = permission(insertEnabled);
       if (reason !== 'ready') {
         stop();
         return report(reason);
@@ -58,7 +113,7 @@ function createMacDictation({
       if (!timer) {
         native ??= access();
         // Ignore a key already held while launching, unlocking or opting in.
-        held = native.keyState(key) !== 'up';
+        held = readKey() !== 'up';
         timer = repeat(poll, 15);
       }
       return report('ready');
@@ -66,67 +121,117 @@ function createMacDictation({
       return unavailable();
     }
   }
+  function start(nextMode) {
+    if (active || blocked() || refresh() !== 'ready') return;
+    target = insertEnabled ? native.capture() : null;
+    if (!target && insertEnabled && !key.startsWith('Volume')) target = native.captureAny?.() || null;
+    // Ordinary volume adjustments outside an editor must not record.
+    // AX calls can block briefly, so recheck the shortcut before starting.
+    const current = readKey();
+    if (
+      (insertEnabled && !target && key.startsWith('Volume')) ||
+      current === 'blocked' ||
+      (nextMode === 'hold' && current !== 'down')
+    ) {
+      finish();
+      return;
+    }
+    if (target) token = randomUUID();
+    active = true;
+    mode = nextMode;
+    awaitingRelease = nextMode === 'hold';
+    shortcut({
+      type: 'fn-down',
+      mode: nextMode,
+      target: { id: token || '', app: target?.app || '' },
+    });
+  }
   function poll() {
     try {
-      const state = native.keyState(key);
+      const current = now();
+      if (tapDeadline !== undefined && current > tapDeadline) tapDeadline = undefined;
+      const state = readKey();
+      const tapAllowed = handsFreeEnabled && TAP_KEYS.has(key);
       if (state === 'up') {
-        pressedAt = undefined;
+        if (pressedAt !== undefined) {
+          pressedAt = undefined;
+          if (!active && tapAllowed) tapDeadline = current + DOUBLE_TAP_MS;
+        }
         if (awaitingRelease) {
           awaitingRelease = false;
+          mode = 'stopping';
           shortcut('fn-up');
         }
       } else if (state === 'blocked') {
         // A modifier chord is not a release. Latch it until the chosen key
         // comes up so dropping the modifier cannot start a new recording.
         pressedAt = undefined;
+        tapDeadline = undefined;
         if (awaitingRelease) {
           shortcut('cancel');
           finish();
         }
       } else if (!held) {
-        if (!active && !blocked()) pressedAt = now();
-      } else if (pressedAt !== undefined && now() - pressedAt >= HOLD_MS[key]) {
+        if (active && mode === 'locked' && !awaitingRelease) {
+          awaitingRelease = true;
+        } else if (!active && !blocked()) {
+          if (tapAllowed && tapDeadline !== undefined && current <= tapDeadline) {
+            tapDeadline = undefined;
+            pressedAt = undefined;
+            start('locked');
+          } else {
+            tapDeadline = undefined;
+            pressedAt = current;
+          }
+        }
+      } else if (pressedAt !== undefined && current - pressedAt >= HOLD_MS[key]) {
         // Filter taps and do not start halfway through an existing operation.
         pressedAt = undefined;
-        if (!active && !blocked() && refresh() === 'ready') {
-          target = native.capture();
-          // Ordinary volume adjustments outside an editor must not record.
-          // AX calls can block briefly, so recheck the hold before starting.
-          if ((!target && key.startsWith('Volume')) || native.keyState(key) !== 'down') {
-            finish();
-            return;
-          }
-          if (target) token = randomUUID();
-          active = true;
-          awaitingRelease = true;
-          shortcut({ type: 'fn-down', target: { id: token || '', app: target?.app || '' } });
-        }
+        tapDeadline = undefined;
+        start('hold');
       }
       held = state !== 'up';
     } catch {
       unavailable();
     }
   }
-  function enable(value, nextKey = 'Fn') {
-    if (!value || typeof nextKey !== 'string' || !Object.hasOwn(HOLD_MS, nextKey)) {
+  function enable(value, nextKey = 'Fn', options = {}) {
+    const nextInsert = options?.insert !== false;
+    const nextHandsFree = options?.handsFree !== false;
+    const nextCustom = nextKey === 'Custom' ? sanitizeCustom(options?.custom) : null;
+    if (
+      !value ||
+      typeof nextKey !== 'string' ||
+      !Object.hasOwn(HOLD_MS, nextKey) ||
+      (nextKey === 'Custom' && !nextCustom)
+    ) {
       enabled = false;
+      insertEnabled = nextInsert;
+      handsFreeEnabled = nextHandsFree;
+      customShortcut = nextCustom;
       stop();
       clear(check);
       check = undefined;
       native?.close();
       native = undefined;
-      return report(value ? 'error' : 'off');
+      return report(value && nextKey !== 'Custom' ? 'error' : 'off');
     }
-    if (key !== nextKey) {
+    if (key !== nextKey || insertEnabled !== nextInsert || !sameCustom(customShortcut, nextCustom)) {
       stop();
       key = nextKey;
+      insertEnabled = nextInsert;
+      customShortcut = nextCustom;
+    }
+    if (handsFreeEnabled !== nextHandsFree) {
+      handsFreeEnabled = nextHandsFree;
+      if (!handsFreeEnabled) tapDeadline = undefined;
     }
     enabled = true;
     check ??= repeat(refresh, 1800);
     return refresh();
   }
   function insert(id, text) {
-    if (!token || id !== token || !active || held || awaitingRelease) return false;
+    if (!insertEnabled || !token || id !== token || !active || held || awaitingRelease) return false;
     try {
       if (
         typeof text !== 'string' ||
@@ -134,7 +239,7 @@ function createMacDictation({
         text.length > 200000 ||
         !enabled ||
         paused ||
-        permission() !== 'ready'
+        permission(true) !== 'ready'
       )
         return false;
       return native.insert(target, text) === true;
@@ -144,12 +249,54 @@ function createMacDictation({
       finish();
     }
   }
+  async function insertWithFallback(id, text, pasteFn, options = {}) {
+    if (!insertEnabled || !token || id !== token || !active || held || awaitingRelease) return false;
+    const pasteMode = ['smart', 'paste', 'direct'].includes(options.pasteMode)
+      ? options.pasteMode
+      : 'smart';
+    try {
+      if (
+        typeof text !== 'string' ||
+        !text.trim() ||
+        text.length > 200000 ||
+        !enabled ||
+        paused ||
+        permission(true) !== 'ready'
+      )
+        return false;
+      const chromium = CHROMIUM_APPS.test(target.app || '');
+      if (pasteMode === 'direct') {
+        if (target.pasteOnly) return false;
+        return native.insert(target, text) === true;
+      }
+      if (pasteMode === 'smart' && !target.pasteOnly && !chromium && native.insert(target, text) === true) {
+        console.log('[voxa-insert] direct AX ok:', target.app);
+        return true;
+      }
+      if (pasteFn && native.canPasteTarget?.(target) === true) {
+        const ok = (await pasteFn(target, () => native.postPaste(target))) === true;
+        console.log('[voxa-insert] paste fallback:', target.app, 'ok:', ok);
+        return ok;
+      }
+      console.log('[voxa-insert] cannot paste target:', target.app, 'axFallback:', !!target.axFallback);
+      return false;
+    } catch (err) {
+      console.log('[voxa-insert] error:', err?.message || err);
+      return false;
+    } finally {
+      finish();
+    }
+  }
+  function modifiers() {
+    native ??= access();
+    return native.readModifiers();
+  }
   function pause(value) {
     paused = value;
     if (paused) stop();
     else refresh();
   }
-  return { enable, finish, insert, pause };
+  return { enable, finish, insert, insertWithFallback, modifiers, pause };
 }
 
 module.exports = { createMacDictation };

@@ -27,11 +27,12 @@ function fixture() {
     },
     down() {
       f.poll(true);
-      f.poll(true, 75);
+      f.poll(true, 275);
     },
   };
   const control = createMacDictation({
-    permission: () => f.permission,
+    permission: (needsAccessibility) =>
+      typeof f.permission === 'function' ? f.permission(needsAccessibility) : f.permission,
     blocked: () => f.busy,
     shortcut: (e) => events.push(e),
     statusChanged: (s) => statuses.push(s),
@@ -42,10 +43,11 @@ function fixture() {
     clear: (id) => timers.delete(id),
     now: () => time,
     access: () => ({
-      keyState: (name) => {
-        f.checked.push(name);
+      keyState: (name, custom) => {
+        f.checked.push(custom ? name + ':' + custom.label : name);
         return f.held ? (f.chord ? 'blocked' : 'down') : 'up';
       },
+      readModifiers: () => ({ fn: false, ctrl: false, option: false, shift: false, cmd: false }),
       capture: () => {
         if (f.releaseDuringCapture) f.held = false;
         return f.target;
@@ -94,6 +96,7 @@ test('Fn taps and presses beginning during another session are ignored', () => {
   f.enable(true);
   f.poll(true);
   f.poll(false);
+  f.poll(false, 400); // expire tap window before next gesture
   f.busy = true;
   f.down();
   f.busy = false;
@@ -106,6 +109,198 @@ test('Fn taps and presses beginning during another session are ignored', () => {
   f.poll(false);
   assert.equal(f.events.length, 2);
   assert.equal(f.events[1], 'fn-up');
+});
+
+for (const name of ['Fn', 'FnOption', 'RightOption']) {
+  test(name + ' double-tap locks hands-free and a third press stops and inserts', () => {
+    const f = fixture();
+    assert.equal(f.enable(true, name), 'ready');
+    // Tap 1
+    f.poll(true);
+    f.poll(false, 120);
+    assert.deepEqual(f.events, []);
+    // Tap 2 within 390 ms locks immediately and survives release
+    f.poll(true, 200);
+    assert.equal(f.events.length, 1);
+    assert.equal(f.events[0].type, 'fn-down');
+    assert.equal(f.events[0].mode, 'locked');
+    assert.ok(f.events[0].target.id);
+    f.poll(false, 120);
+    // Modifier chords while locked do not cancel hands-free recording
+    f.chord = true;
+    f.poll(true, 500);
+    f.chord = false;
+    f.poll(false, 50);
+    assert.equal(f.events.length, 1);
+    // Tap 3 stops on release and allows insertion
+    f.poll(true, 500);
+    assert.equal(f.events.length, 1);
+    f.poll(false, 100);
+    assert.deepEqual(f.events.slice(1), ['fn-up']);
+    assert.equal(f.insert(f.events[0].target.id, 'Hands free'), true);
+    assert.deepEqual(f.writes, [{ target: f.target, text: 'Hands free' }]);
+  });
+}
+
+test('FnOption single tap expires cleanly and a late second tap becomes a hold', () => {
+  const f = fixture();
+  f.enable(true, 'FnOption');
+  f.poll(true);
+  f.poll(false, 100);
+  f.poll(false, 400);
+  assert.deepEqual(f.events, []);
+  f.poll(true, 20);
+  assert.deepEqual(f.events, []);
+  f.poll(true, 260);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].mode, 'hold');
+  f.poll(false, 100);
+  assert.equal(f.events[1], 'fn-up');
+});
+
+test('FnOption works without Accessibility when direct insertion is off', () => {
+  const f = fixture();
+  f.permission = (needsAccessibility) => (needsAccessibility ? 'accessibility' : 'ready');
+  assert.equal(f.enable(true, 'FnOption', { insert: false }), 'ready');
+  f.poll(true);
+  f.poll(true, 260);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].mode, 'hold');
+  assert.equal(f.events[0].target.id, '');
+  f.poll(false, 100);
+  assert.equal(f.events[1], 'fn-up');
+  assert.equal(f.insert('', 'hello'), false);
+  assert.deepEqual(f.writes, []);
+  // Turning direct insertion on immediately re-checks Accessibility
+  assert.equal(f.enable(true, 'FnOption', { insert: true }), 'accessibility');
+  assert.ok(!f.timers.has(15));
+});
+
+test('Custom shortcut supports hold, double-tap, and disables double-tap when handsFree is false', () => {
+  const f = fixture();
+  const custom = {
+    label: 'Option + Space',
+    modifiers: { fn: false, ctrl: false, option: true, shift: false, cmd: false },
+    keyCode: 0x31,
+  };
+  // Unset custom shortcut stays cleanly off
+  assert.equal(f.enable(true, 'Custom', { custom: null }), 'off');
+  assert.ok(!f.timers.has(15));
+
+  // With hands-free enabled: double-tap locks
+  assert.equal(f.enable(true, 'Custom', { custom, handsFree: true }), 'ready');
+  f.poll(true);
+  f.poll(false, 100);
+  f.poll(true, 180);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].mode, 'locked');
+  f.poll(false, 100);
+  f.poll(true, 200);
+  f.poll(false, 100);
+  assert.equal(f.events[1], 'fn-up');
+  assert.equal(f.insert(f.events[0].target.id, 'custom text'), true);
+  assert.ok(f.checked.every((c) => c === 'Custom:Option + Space'));
+
+  // With hands-free disabled: double-tap never locks, hold still works
+  assert.equal(f.enable(true, 'Custom', { custom, handsFree: false }), 'ready');
+  f.events.length = 0;
+  f.poll(true);
+  f.poll(false, 100);
+  f.poll(true, 180);
+  f.poll(false, 100);
+  assert.deepEqual(f.events, []);
+  f.poll(true, 100);
+  f.poll(true, 260);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.events[0].mode, 'hold');
+  f.poll(false, 100);
+  assert.equal(f.events[1], 'fn-up');
+});
+
+test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targets, direct AX for native apps', async () => {
+  const pasted = [];
+  let canPaste = true;
+  let captured = { app: 'Antigravity IDE' };
+  let released = 0;
+  let writes = 0;
+  let time = 0;
+  const timers = new Map();
+  const events = [];
+  const d = createMacDictation({
+    permission: () => 'ready',
+    blocked: () => false,
+    shortcut: (e) => events.push(e),
+    statusChanged: () => {},
+    repeat: (fn, ms) => {
+      timers.set(ms, fn);
+      return ms;
+    },
+    clear: (id) => timers.delete(id),
+    now: () => time,
+    access: () => ({
+      keyState: () => (dHeld ? 'down' : 'up'),
+      readModifiers: () => ({ fn: false, ctrl: false, option: false, shift: false, cmd: false }),
+      capture: () => (captured?.pasteOnly ? null : captured),
+      captureAny: () => (captured?.pasteOnly ? captured : null),
+      canPasteTarget: () => canPaste,
+      postPaste: (t) => {
+        pasted.push(t.app);
+        return true;
+      },
+      insert: () => {
+        writes++;
+        return true;
+      },
+      release: () => released++,
+      close: () => {},
+    }),
+  });
+  let dHeld = false;
+  const poll = (h, ms = 15) => {
+    time += ms;
+    dHeld = h;
+    timers.get(15)?.();
+  };
+  d.enable(true, 'FnOption');
+
+  // 1. Antigravity IDE -> uses paste fallback, never writes via AXSelectedText
+  poll(true);
+  poll(true, 260);
+  poll(false, 50);
+  const id1 = events[0].target.id;
+  assert.equal(
+    await d.insertWithFallback(id1, 'Hello Antigravity', async (_t, post) => post()),
+    true,
+  );
+  assert.equal(writes, 0);
+  assert.deepEqual(pasted, ['Antigravity IDE']);
+
+  // 2. Native TextEdit -> uses direct AXSelectedText, never calls paste fallback
+  captured = { app: 'TextEdit' };
+  poll(true, 50);
+  poll(true, 260);
+  poll(false, 50);
+  const id2 = events.at(-2).target.id;
+  assert.equal(
+    await d.insertWithFallback(id2, 'Hello TextEdit', async (_t, post) => post()),
+    true,
+  );
+  assert.equal(writes, 1);
+  assert.deepEqual(pasted, ['Antigravity IDE']);
+
+  // 3. pasteOnly target fails closed if canPasteTarget returns false
+  captured = { app: 'Slack', pasteOnly: true };
+  canPaste = false;
+  poll(true, 50);
+  poll(true, 260);
+  poll(false, 50);
+  const id3 = events.at(-2).target.id;
+  assert.equal(
+    await d.insertWithFallback(id3, 'Should not paste', async (_t, post) => post()),
+    false,
+  );
+  assert.equal(released, 3);
+  assert.deepEqual(pasted, ['Antigravity IDE']);
 });
 
 test('only the issued one-use token can insert after Fn release', () => {
@@ -140,6 +335,25 @@ test('unsupported fields get no authority to write elsewhere', () => {
   f.finish();
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.released, []);
+});
+
+test('FnOption starts hold at 260 ms and issues one release and one insertion', () => {
+  const f = fixture();
+  assert.equal(f.enable(true, 'FnOption'), 'ready');
+  f.poll(true);
+  f.poll(true, 259);
+  f.poll(false);
+  assert.deepEqual(f.events, []);
+  f.poll(false, 400);
+  f.poll(true);
+  f.poll(true, 260);
+  assert.equal(f.events[0].type, 'fn-down');
+  assert.equal(f.events[0].mode, 'hold');
+  assert.ok(f.checked.every((key) => key === 'FnOption'));
+  assert.equal(f.insert(f.events[0].target.id, 'early'), false);
+  f.poll(false);
+  assert.deepEqual(f.events.slice(1), ['fn-up']);
+  assert.equal(f.insert(f.events[0].target.id, 'hello'), true);
 });
 
 for (const name of ['RightOption', 'VolumeUp', 'VolumeDown']) {

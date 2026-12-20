@@ -16,7 +16,8 @@ import { languages } from './languages.mjs';
 import { renderLibrary } from './library.mjs';
 import { renderSettings } from './settings.mjs';
 import { icon } from './icons.mjs';
-import { $, menu, labels, options, toast, explain, ask, dialog, para, field, wave } from './ui.mjs';
+import { installDropdowns } from './dropdown.mjs';
+import { $, menu, labels, options, toast, explain, ask, dialog, para, field, wave, playCue } from './ui.mjs';
 
 const bridge = window.voxa;
 const editor = $('text');
@@ -26,6 +27,7 @@ let system,
   data,
   cfg,
   refreshLogin,
+  cleanupSettings,
   page = 'home',
   context = '',
   ready = false,
@@ -36,39 +38,77 @@ let previous,
   tick;
 const isWindows = () => system.platform === 'win32';
 const isMac = () => system.platform === 'darwin';
+const macLabel = () => keyLabel(cfg.macKey, cfg.macCustomShortcut);
+const macHasShortcut = () =>
+  cfg.macKey !== 'Off' && (cfg.macKey !== 'Custom' || !!cfg.macCustomShortcut);
+const macHandsFreeOn = () =>
+  macHasShortcut() && cfg.macHandsFree !== false && !Object.hasOwn(volumeKeys, cfg.macKey);
 const macHints = {
   error: 'The Mac shortcut could not start. Reopen Voxa or use the microphone button.',
   microphone: 'Allow Microphone access in System Settings → Privacy & Security, then try again.',
   accessibility:
     'Enable Voxa under System Settings → Privacy & Security → Accessibility. Reopen Voxa if needed.',
   get ready() {
-    return (
-      'Hold ' + keyLabel(cfg.macKey) + ' in a text field. Release to insert without using the clipboard.'
-    );
+    if (cfg.macKey === 'Off') return 'The shortcut key is off. You can still use the microphone button.';
+    if (cfg.macKey === 'Custom' && !cfg.macCustomShortcut)
+      return 'Record a custom shortcut in Settings or use the microphone button.';
+    const label = macLabel();
+    const tail = cfg.macFn ? ' to insert without using the clipboard.' : ' to dictate into Voxa.';
+    if (Object.hasOwn(volumeKeys, cfg.macKey))
+      return 'Hold ' + label + ' in a text field and release' + tail;
+    return macHandsFreeOn()
+      ? 'Hold ' + label + ' to dictate, or double-tap for hands-free' + tail
+      : 'Hold ' + label + ' to dictate and release' + tail;
   },
-  off: 'Enable hold-to-talk to type directly into other apps without using the clipboard.',
+  off: 'Choose a shortcut key above. Turn this on to type directly into other apps without using the clipboard.',
+};
+const macInsertHint = () => {
+  if (!cfg.macFn)
+    return 'Enable to type directly into other apps without using the clipboard. Leave off to keep text in Voxa.';
+  if (system.macStatus === 'ready')
+    return 'Active. Text inserts into the original field without using the clipboard.';
+  return macHints[system.macStatus] || macHints.off;
 };
 function updateMacStatus(status) {
   const changed = system.macStatus !== status;
   system.macStatus = status;
   const setup = $('mac-setup');
-  setup.hidden = !isMac() || status === 'ready' || page !== 'home';
-  setup.textContent = cfg.macFn ? 'Check permissions' : 'Enable ' + keyLabel(cfg.macKey) + ' dictation';
+  setup.hidden = !isMac() || !macHasShortcut() || status === 'ready' || page !== 'home';
+  setup.textContent = cfg.macFn ? 'Check permissions' : 'Enable ' + macLabel() + ' dictation';
   setup.title = macHints[status] || '';
-  if ($('setting-macFn-hint')) $('setting-macFn-hint').textContent = macHints[status];
-  if (changed && status === 'ready')
-    toast('Hold ' + keyLabel(cfg.macKey) + ' in Notes to try dictation.');
+  if ($('setting-macFn-hint')) $('setting-macFn-hint').textContent = macInsertHint();
+  if (changed && status === 'ready' && macHasShortcut())
+    toast(
+      Object.hasOwn(volumeKeys, cfg.macKey)
+        ? 'Hold ' + macLabel() + ' in a text field to try dictation.'
+        : macHandsFreeOn()
+          ? 'Hold ' + macLabel() + ' to talk, or double-tap for hands-free.'
+          : 'Hold ' + macLabel() + ' to dictate and release to finish.',
+    );
   idleUI();
 }
 async function configureMac(value) {
   if (value) {
+    const label = macHasShortcut() ? macLabel() : 'your shortcut key';
     const proceed = await dialog(
-      'Hold ' + keyLabel(cfg.macKey) + ' to dictate',
+      'Dictate in other apps',
       [
         para(
-          cfg.macKey === 'Fn'
-            ? 'In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing”. Quit other apps that use Fn for dictation.'
-            : 'Hold your chosen key alone until Listening appears. Speak, then release to finish.',
+          cfg.macKey === 'Fn' ||
+            cfg.macKey === 'FnOption' ||
+            (cfg.macKey === 'Custom' && cfg.macCustomShortcut?.modifiers?.fn)
+            ? 'In System Settings → Keyboard, set “Press 🌐 key to” to “Do Nothing”. Hold ' +
+                label +
+                (macHandsFreeOn()
+                  ? ' to record, or double-tap for hands-free.'
+                  : ' to record and release.')
+            : Object.hasOwn(volumeKeys, cfg.macKey)
+              ? 'Hold ' + label + ' alone until Listening appears. Speak, then release to finish.'
+              : 'Hold ' +
+                label +
+                (macHandsFreeOn()
+                  ? ' to record, or double-tap for hands-free.'
+                  : ' to record and release.'),
         ),
         para(
           'Allow Microphone to record speech. Allow Accessibility to insert text in the original field without using your clipboard.',
@@ -85,7 +125,9 @@ async function configureMac(value) {
   const previous = cfg.macFn;
   cfg.macFn = value;
   if (!(await save())) cfg.macFn = previous;
-  if (value && cfg.macFn && system.macStatus !== 'ready') toast(macHints[system.macStatus]);
+  updateMacStatus(system.macStatus);
+  if (value && cfg.macFn && macHasShortcut() && system.macStatus !== 'ready')
+    toast(macHints[system.macStatus]);
 }
 
 function uiNotice() {
@@ -124,8 +166,10 @@ function go(next) {
     return;
   }
   if (!Object.hasOwn(labels, next)) return;
+  cleanupSettings?.();
+  cleanupSettings = undefined;
   page = next;
-  $('mac-setup').hidden = !isMac() || system.macStatus === 'ready' || page !== 'home';
+  $('mac-setup').hidden = !isMac() || !macHasShortcut() || system.macStatus === 'ready' || page !== 'home';
   document.querySelector('h1').textContent = labels[page][0];
   document.querySelectorAll('[data-page]').forEach((b) => {
     if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
@@ -138,7 +182,7 @@ function go(next) {
   const api = { data, icon, save, open, go, toast, exportFile: bridge.export, confirm: ask };
   refreshLogin = undefined;
   if (page === 'settings') {
-    refreshLogin = renderSettings($('view'), {
+    const mounted = renderSettings($('view'), {
       ...api,
       system,
       styles,
@@ -149,10 +193,15 @@ function go(next) {
       bind,
       configureMac,
       macHints,
+      macInsertHint,
       login: bridge.login,
+      pauseMac: bridge.pauseMac,
+      readMacModifiers: bridge.readMacModifiers,
       refreshMac: () => updateMacStatus(system.macStatus),
       ollama: bridge.models,
     });
+    refreshLogin = mounted.refreshLogin;
+    cleanupSettings = mounted.cleanup;
   } else if (page === 'home') {
     if (!operation) idleUI();
     draw();
@@ -213,8 +262,26 @@ function idleUI() {
     setTalk('mic', 'Start recording');
     $('state').textContent = 'Ready to dictate';
     $('hint').textContent = 'Click the microphone to start';
-    if (isMac() && cfg.macFn) {
-      $('hint').textContent = macHints[system.macStatus];
+    if (isMac()) {
+      if (cfg.macKey === 'Off') {
+        $('hint').textContent = 'Click the microphone to start';
+      } else if (cfg.macKey === 'Custom' && !cfg.macCustomShortcut) {
+        $('hint').textContent = 'Record a custom shortcut in Settings or click the microphone';
+      } else if (system.macStatus !== 'ready') {
+        $('hint').textContent = macHints[system.macStatus];
+      } else {
+        $('hint').textContent = 'Hold ';
+        const key = document.createElement('kbd');
+        key.textContent = macLabel();
+        $('hint').append(
+          key,
+          Object.hasOwn(volumeKeys, cfg.macKey)
+            ? ' in a text field, then release to finish'
+            : macHandsFreeOn()
+              ? ' to talk or double-tap for hands-free'
+              : ' to talk, then release to finish',
+        );
+      }
     } else if (system.connected) {
       $('hint').textContent = isWindows() ? 'Hold ' : 'Press ';
       const key = document.createElement('kbd');
@@ -303,12 +370,12 @@ function begin() {
 }
 async function startCapture(source, target) {
   if (!validStart()) {
-    if (source === 'fn') bridge.ignoreMac();
+    if (source === 'fn' || source === 'fn-locked') bridge.ignoreMac();
     shortcut.reset();
     return;
   }
   const job = task('mic', 'Starting microphone', 'Press Esc to cancel', source);
-  if (source === 'fn') job.target = target;
+  if (source === 'fn' || source === 'fn-locked') job.target = target;
   const signal = job.controller.signal;
   bridge.indicate('starting');
   try {
@@ -339,7 +406,8 @@ async function startCapture(source, target) {
       return;
     }
     job.recorder = recorder;
-    bridge.indicate('listening');
+    if (cfg.soundCues !== false) playCue('start');
+    bridge.indicate(source === 'fn-locked' ? 'locked' : 'listening');
     const started = performance.now();
     setTalk('square', 'Stop recording');
     $('talk').classList.add('recording');
@@ -348,12 +416,14 @@ async function startCapture(source, target) {
       const elapsed = Math.floor((performance.now() - started) / 1000);
       const action =
         source === 'fn' || source === 'volume'
-          ? 'Release ' + keyLabel(source === 'fn' ? cfg.macKey : cfg.key) + ' to finish'
-          : source === 'command' || shortcut.mode === 'locked'
-            ? 'Tap ' + cfg.key + ' or click stop'
-            : source === 'key'
-              ? 'Release ' + cfg.key + ' to finish'
-              : 'Click stop to finish';
+          ? 'Release ' + (source === 'fn' ? macLabel() : keyLabel(cfg.key)) + ' to finish'
+          : source === 'fn-locked'
+            ? 'Tap ' + macLabel() + ' or click stop'
+            : source === 'command' || shortcut.mode === 'locked'
+              ? 'Tap ' + cfg.key + ' or click stop'
+              : source === 'key'
+                ? 'Release ' + cfg.key + ' to finish'
+                : 'Click stop to finish';
       $('hint').textContent =
         Math.floor(elapsed / 60) +
         ':' +
@@ -372,7 +442,7 @@ async function finish() {
   const job = operation;
   if (job?.type !== 'mic') return;
   if (!job.recorder) {
-    if (job.source === 'fn' || job.source === 'volume') {
+    if (job.source === 'fn' || job.source === 'fn-locked' || job.source === 'volume') {
       job.controller.abort();
       done(job);
       return;
@@ -383,6 +453,7 @@ async function finish() {
   clearInterval(tick);
   shortcut.reset();
   job.type = 'process';
+  if (cfg.soundCues !== false) playCue('stop');
   draw();
   bridge.indicate('working');
   $('state').textContent = 'Transcribing locally';
@@ -441,11 +512,11 @@ async function processAudio(job, samples) {
   const time = Date.now();
   if (cfg.history !== 'off') data.history.unshift({ time, text, seconds: duration, style });
   if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
-  const fn = job.source === 'fn';
+  const fn = job.source === 'fn' || job.source === 'fn-locked';
   const outside =
     job.source === 'key' || job.source === 'volume' || command || job.source === 'toggle' || fn;
   let pasted = false;
-  if (fn && cfg.macFn && job.target?.id && !caution) {
+  if (fn && cfg.macFn && job.target?.id) {
     pasted = await bridge.insertMac(job.target.id, text);
   } else if (!fn && outside && cfg.paste && job.target?.id && !caution) {
     // No automatic Enter. Multiline content can execute in terminals even without Enter.
@@ -457,10 +528,16 @@ async function processAudio(job, samples) {
   if (operation !== job) return;
   if (outside && !pasted) bridge.show();
   done(job);
+  if (pasted && cfg.soundCues !== false) playCue('done');
+  else if (!pasted && outside && cfg.soundCues !== false) playCue('error');
   if (caution) toast(caution);
   else if (pasted) toast('Inserted into ' + job.target.app);
   else if (fn || (outside && cfg.paste))
-    toast('Kept in Voxa. The destination was unavailable or changed.');
+    toast(
+      job.target?.id
+        ? 'Text saved in Voxa. Could not insert into ' + job.target.app + '.'
+        : 'Text saved in Voxa. No active text input was focused.',
+    );
 }
 function onShortcut(type) {
   if (type === 'hold-up') {
@@ -472,11 +549,12 @@ function onShortcut(type) {
     return;
   }
   if (type === 'fn-up') {
-    if (operation?.source === 'fn') finish();
+    if (operation?.source === 'fn' || operation?.source === 'fn-locked') finish();
     return;
   }
   if (type?.type === 'fn-down') {
-    if (isMac() && cfg.macFn && !operation) startCapture('fn', type.target);
+    if (isMac() && macHasShortcut() && !operation)
+      startCapture(type.mode === 'locked' ? 'fn-locked' : 'fn', type.target);
     else bridge.ignoreMac();
     return;
   }
@@ -638,24 +716,42 @@ async function configureInput() {
   }
 }
 async function help() {
-  const key = system.connected ? keyLabel(cfg.key) : 'the record button';
+  const key = isMac()
+    ? macHasShortcut()
+      ? macLabel()
+      : 'the record button'
+    : system.connected
+      ? keyLabel(cfg.key)
+      : 'the record button';
   await dialog(
     'How to use Voxa',
     [
       para(
-        isWindows() && system.connected
-          ? Object.hasOwn(volumeKeys, cfg.key)
+        isMac() && macHasShortcut()
+          ? Object.hasOwn(volumeKeys, cfg.macKey)
             ? 'Hold ' +
               key +
               ' in a supported text field until Listening appears. Speak and release. A short press adjusts volume.'
-            : 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
-          : 'Use ' + key + ' to start and stop recording.',
+            : macHandsFreeOn()
+              ? 'Hold ' +
+                key +
+                ' to dictate and release to finish. Double-tap ' +
+                key +
+                ' for hands-free recording, then tap once to stop.'
+              : 'Hold ' + key + ' to dictate and release to finish.'
+          : isWindows() && system.connected
+            ? Object.hasOwn(volumeKeys, cfg.key)
+              ? 'Hold ' +
+                key +
+                ' in a supported text field until Listening appears. Speak and release. A short press adjusts volume.'
+              : 'Hold ' + key + ' to dictate. Double-tap to lock, then tap once to stop.'
+            : 'Use ' + key + ' to start and stop recording.',
       ),
       para('Esc cancels recording. Each session lasts up to 20 minutes.'),
       ...(isMac()
         ? [
             para(
-              'Choose a hold key in Settings and enable Dictate in other apps. Hold the key alone, speak and release to type in a supported text field. Leave the cursor in place until the text appears.',
+              'Enable Dictate in other apps in Settings to type directly into a supported text field without using the clipboard. Leave the cursor in place until the text appears.',
             ),
           ]
         : []),
@@ -676,6 +772,7 @@ async function help() {
 }
 function wire() {
   menu();
+  installDropdowns();
   window.addEventListener('focus', () => refreshLogin?.());
   if (isMac()) {
     $('mac-setup').onclick = () => configureMac(true);

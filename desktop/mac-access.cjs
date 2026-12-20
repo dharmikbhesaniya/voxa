@@ -3,9 +3,54 @@
 const FN = 1 << 23; // kCGEventFlagMaskSecondaryFn
 const OPTION = 1 << 19; // kCGEventFlagMaskAlternate
 const OTHER_MODIFIERS = 0x1e0000; // Shift, Control, Option, Command
+const MOD_FLAGS = {
+  fn: FN,
+  ctrl: 1 << 18, // kCGEventFlagMaskControl
+  option: OPTION,
+  shift: 1 << 17, // kCGEventFlagMaskShift
+  cmd: 1 << 20, // kCGEventFlagMaskCommand
+};
+const FKEY_CODES = new Set([
+  0x40, 0x4f, 0x50, 0x5a, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67, 0x69, 0x6a, 0x6b, 0x6d, 0x6f, 0x71,
+  0x76, 0x78, 0x7a,
+]);
 // HIToolbox/Events.h virtual key codes. Some keyboards handle volume in
 // firmware or expose only media events. Leave those keys to macOS.
 const KEY_CODES = { RightOption: 0x3d, VolumeUp: 0x48, VolumeDown: 0x49 };
+const CMD_FLAG = 1 << 20;
+const KEY_V = 0x09; // kVK_ANSI_V
+const PASTE_ROLES = [
+  'AXTextField',
+  'AXTextArea',
+  'AXComboBox',
+  'AXSearchField',
+  'AXGroup',
+  'AXWebArea',
+  'AXScrollArea',
+  'AXLayoutArea',
+];
+const CHROMIUM_APP_RE =
+  /^(?:electron|antigravity|visual studio code|code|cursor|google chrome|arc|brave browser|microsoft edge|slack|discord|notion|obsidian|figma|linear)/i;
+
+function normalizeCustom(custom) {
+  if (!custom || typeof custom !== 'object' || !custom.modifiers || typeof custom.modifiers !== 'object')
+    return null;
+  let required = 0;
+  for (const [id, bit] of Object.entries(MOD_FLAGS)) {
+    if (custom.modifiers[id] === true) required |= bit;
+  }
+  const keyCode =
+    custom.keyCode === null || custom.keyCode === undefined
+      ? null
+      : Number.isInteger(custom.keyCode) && custom.keyCode >= 0 && custom.keyCode <= 127
+        ? custom.keyCode
+        : -1;
+  if (keyCode === -1 || (required === 0 && keyCode === null)) return null;
+  let disallowed = (OTHER_MODIFIERS | FN) & ~required;
+  // On MacBooks defaulting the top row to media keys, pressing an F-key may set Fn.
+  if (keyCode !== null && FKEY_CODES.has(keyCode) && custom.modifiers.fn !== true) disallowed &= ~FN;
+  return { required, disallowed, keyCode };
+}
 const NO_ATTRIBUTE = new Set([-25205, -25212]); // unsupported or no value
 const BLOCKED =
   /^(?:Terminal|iTerm2?|Warp|Alacritty|Ghostty|kitty|WezTerm|Tabby|Hyper|Rio|loginwindow|SecurityAgent)$/i;
@@ -43,6 +88,107 @@ function createMacAccess(koffi = require('koffi')) {
     'void CGEventKeyboardSetUnicodeString(void *, unsigned long, const char16_t *)',
   );
   const post = cg.func('void CGEventPostToPid(int, void *)');
+  let postGlobal, sourceCreate, cfTrue, objcApi, newAppFn;
+  function getPostGlobal() {
+    if (postGlobal === undefined) {
+      try {
+        postGlobal = cg.func('void CGEventPost(uint32_t, void *)');
+      } catch {
+        postGlobal = null;
+      }
+    }
+    return postGlobal;
+  }
+  function getSourceCreate() {
+    if (sourceCreate === undefined) {
+      try {
+        sourceCreate = cg.func('void *CGEventSourceCreate(int)');
+      } catch {
+        sourceCreate = null;
+      }
+    }
+    return sourceCreate;
+  }
+  function getCFTrue() {
+    if (cfTrue === undefined) {
+      try {
+        const dataCreate = cf.func('void *CFDataCreate(void *, const uint8_t *, long)');
+        const plist = cf.func(
+          'void *CFPropertyListCreateWithData(void *, void *, unsigned long, void *, void *)',
+        );
+        const xml = Buffer.from('<true/>');
+        const data = dataCreate(null, xml, xml.length);
+        if (data) {
+          cfTrue = plist(null, data, 0, null, null) || null;
+          drop(data);
+        } else cfTrue = null;
+      } catch {
+        cfTrue = null;
+      }
+    }
+    return cfTrue;
+  }
+  function wakeManualAX(appEl) {
+    const val = getCFTrue();
+    if (!val || !appEl) return;
+    try {
+      set(appEl, name('AXManualAccessibility'), val);
+    } catch {
+      // Ignore apps that do not expose AXManualAccessibility.
+    }
+  }
+  function appNameForPid(pid) {
+    const path = Buffer.alloc(4096);
+    const length = pathFor(pid, path, path.length);
+    if (length <= 0 || length >= path.length) return '';
+    const executable = path.toString('utf8', 0, length).replace(/\0$/, '');
+    return executable.match(/\/([^/]+)\.app\//i)?.[1] || executable.split('/').pop() || '';
+  }
+  function getNewApp() {
+    if (newAppFn === undefined) {
+      try {
+        newAppFn = ax.func('void *AXUIElementCreateApplication(int)');
+      } catch {
+        newAppFn = null;
+      }
+    }
+    return newAppFn;
+  }
+  function getPostGlobal() {
+    if (postGlobal === undefined) {
+      try {
+        postGlobal = cg.func('void CGEventPost(uint32_t, void *)');
+      } catch {
+        postGlobal = null;
+      }
+    }
+    return postGlobal;
+  }
+  function frontmostPid() {
+    try {
+      if (!objcApi) {
+        koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit');
+        const objc = koffi.load('/usr/lib/libobjc.A.dylib');
+        const getClass = objc.func('void *objc_getClass(const char *)');
+        const sel = objc.func('void *sel_registerName(const char *)');
+        const msgPtr = objc.func('void *objc_msgSend(void *, void *)');
+        const msgInt = objc.func('int objc_msgSend(void *, void *)');
+        objcApi = {
+          ws: getClass('NSWorkspace'),
+          shared: sel('sharedWorkspace'),
+          front: sel('frontmostApplication'),
+          pid: sel('processIdentifier'),
+          msgPtr,
+          msgInt,
+        };
+      }
+      const ws = objcApi.msgPtr(objcApi.ws, objcApi.shared);
+      const app = ws ? objcApi.msgPtr(ws, objcApi.front) : null;
+      return app ? objcApi.msgInt(app, objcApi.pid) : 0;
+    } catch {
+      return 0;
+    }
+  }
 
   const strings = new Map();
   const targets = new Set();
@@ -52,12 +198,35 @@ function createMacAccess(koffi = require('koffi')) {
     throw new Error('Accessibility is unavailable.');
   }
 
-  function keyState(name) {
+  function readModifiers() {
+    if (!system) return { fn: false, ctrl: false, option: false, shift: false, cmd: false };
+    const state = Number(flags(0));
+    return {
+      fn: !!(state & MOD_FLAGS.fn),
+      ctrl: !!(state & MOD_FLAGS.ctrl),
+      option: !!(state & MOD_FLAGS.option),
+      shift: !!(state & MOD_FLAGS.shift),
+      cmd: !!(state & MOD_FLAGS.cmd),
+    };
+  }
+
+  function keyState(name, custom) {
     if (!system) return 'up';
     const state = Number(flags(0)); // kCGEventSourceStateCombinedSessionState
     if (name === 'Fn') {
       if (!(state & FN)) return 'up';
       return state & OTHER_MODIFIERS ? 'blocked' : 'down';
+    }
+    if (name === 'FnOption') {
+      if (!(state & FN) || !(state & OPTION)) return 'up';
+      return state & (OTHER_MODIFIERS & ~OPTION) ? 'blocked' : 'down';
+    }
+    if (name === 'Custom') {
+      const spec = normalizeCustom(custom);
+      if (!spec) return 'up';
+      if (spec.keyCode !== null && !keyDown(1, spec.keyCode)) return 'up';
+      if ((state & spec.required) !== spec.required) return 'up';
+      return state & spec.disallowed ? 'blocked' : 'down';
     }
     // kCGEventSourceStateHIDSystemState queries physical key state and does
     // not intercept, replay or change how macOS handles the volume buttons.
@@ -143,6 +312,141 @@ function createMacAccess(koffi = require('koffi')) {
     });
   }
 
+  function focusedElement(refs, allowManualWake = false) {
+    const out = [null];
+    const err = copy(system, name('AXFocusedUIElement'), out);
+    if (!err && out[0]) {
+      refs.push(out[0]);
+      return out[0];
+    }
+    const fpid = frontmostPid();
+    if (!fpid || fpid === process.pid) return null;
+    const createApp = getNewApp();
+    if (!createApp) return null;
+    const appEl = createApp(fpid);
+    if (!appEl) return null;
+    refs.push(appEl);
+    timeout(appEl, 0.25);
+    if (allowManualWake) wakeManualAX(appEl);
+    const appOut = [null];
+    const appErr = copy(appEl, name('AXFocusedUIElement'), appOut);
+    if (!appErr && appOut[0]) {
+      refs.push(appOut[0]);
+      return appOut[0];
+    }
+    return null;
+  }
+
+  function captureAny() {
+    if (!system || !trusted() || secure()) return null;
+    const refs = [];
+    function get(element, id) {
+      const out = [null];
+      const error = copy(element, name(id), out);
+      if (NO_ATTRIBUTE.has(error)) return null;
+      if (error || !out[0]) throw new Error('Unable to verify focus.');
+      refs.push(out[0]);
+      return out[0];
+    }
+    try {
+      const fpid = frontmostPid();
+      const fApp = fpid && fpid !== process.pid ? appNameForPid(fpid) : '';
+      const isChromium = !!fApp && CHROMIUM_APP_RE.test(fApp);
+      const element = focusedElement(refs, isChromium);
+      if (!element || type(element) !== elementType) {
+        // Electron/Chromium editors (e.g. Antigravity IDE, VS Code) can temporarily
+        // return kAXErrorNoValue (-25212) while waking AXManualAccessibility.
+        if (fpid && fpid !== process.pid && fApp && !BLOCKED.test(fApp) && isChromium) {
+          const createApp = getNewApp();
+          const appEl = createApp ? createApp(fpid) : null;
+          if (!appEl) return null;
+          timeout(appEl, 0.25);
+          const target = {
+            element: appEl,
+            pid: fpid,
+            app: fApp,
+            range: null,
+            direct: false,
+            pasteOnly: true,
+            axFallback: true,
+          };
+          targets.add(target);
+          return target;
+        }
+        return null;
+      }
+      const pid = [0];
+      if (getPid(element, pid) || pid[0] <= 0 || pid[0] === process.pid) return null;
+      const app = appNameForPid(pid[0]);
+      if (!app || BLOCKED.test(app)) return null;
+      const role = get(element, 'AXRole');
+      const subrole = get(element, 'AXSubrole');
+      if (!role || (subrole && equal(subrole, name('AXSecureTextField')))) return null;
+      if (!PASTE_ROLES.some((id) => equal(role, name(id)))) {
+        console.log('[voxa-insert] captureAny rejected non-input role in', app);
+        return null;
+      }
+      const target = { element, pid: pid[0], app, range: null, direct: false, pasteOnly: true };
+      retain(target.element);
+      targets.add(target);
+      return target;
+    } catch {
+      return null;
+    } finally {
+      for (const ref of refs) drop(ref);
+    }
+  }
+
+  function canPasteTarget(target) {
+    if (!targets.has(target) || !system || !trusted() || secure() || !canPost()) return false;
+    const fpid = frontmostPid();
+    if (fpid && fpid !== target.pid) {
+      console.log('[voxa-insert] frontmost pid changed:', target.pid, '->', fpid);
+      return false;
+    }
+    const refs = [];
+    try {
+      const element = focusedElement(refs, !!target.axFallback);
+      if (!element || type(element) !== elementType) return !!target.axFallback && !secure();
+      const pid = [0];
+      if (getPid(element, pid) || pid[0] !== target.pid) return false;
+      const out = [null];
+      const err = copy(element, name('AXSubrole'), out);
+      if (!err && out[0]) {
+        refs.push(out[0]);
+        if (equal(out[0], name('AXSecureTextField'))) return false;
+      }
+      return !secure();
+    } catch {
+      return !!target.axFallback && !secure();
+    } finally {
+      for (const ref of refs) drop(ref);
+    }
+  }
+
+  async function postPaste(target) {
+    const emit = getPostGlobal();
+    if (!emit || !canPasteTarget(target)) return false;
+    const makeSrc = getSourceCreate();
+    const src = makeSrc ? makeSrc(0) : null; // kCGEventSourceStateCombinedSessionState
+    let down, up;
+    try {
+      down = key(src, KEY_V, true);
+      up = key(src, KEY_V, false);
+      if (!down || !up) return false;
+      clearFlags(down, CMD_FLAG);
+      clearFlags(up, CMD_FLAG);
+      emit(1, down); // kCGAnnotatedSessionEventTap
+      await new Promise((r) => setTimeout(r, 18));
+      emit(1, up);
+      return true;
+    } finally {
+      if (down) drop(down);
+      if (up) drop(up);
+      if (src) drop(src);
+    }
+  }
+
   // Some editors expose writable AXValue but no writable AXSelectedText.
   // Never replace the entire value. Post bounded Unicode events to that PID
   // only, without Return, Tab, a clipboard shortcut or a global event.
@@ -203,6 +507,10 @@ function createMacAccess(koffi = require('koffi')) {
     for (const target of targets) release(target);
     for (const value of strings.values()) drop(value);
     strings.clear();
+    if (cfTrue) {
+      drop(cfTrue);
+      cfTrue = null;
+    }
     if (system) {
       timeout(system, 0);
       drop(system);
@@ -210,7 +518,7 @@ function createMacAccess(koffi = require('koffi')) {
     system = null;
   }
 
-  return { keyState, capture, insert, release, close };
+  return { keyState, readModifiers, capture, captureAny, canPasteTarget, postPaste, insert, release, close };
 }
 
-module.exports = { createMacAccess };
+module.exports = { createMacAccess, normalizeCustom };

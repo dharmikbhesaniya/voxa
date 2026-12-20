@@ -67,7 +67,11 @@ let connected = false,
   allowSelection = false,
   commandDeadline = 0,
   pasteEnabled = false,
-  clipboardFallback = false;
+  clipboardFallback = false,
+  macPasteMode = 'smart',
+  macRestoreClipboard = true,
+  macPasteDelay = 350,
+  badgeTimer = null;
 const send = (topic, value) => {
   if (win && !win.isDestroyed()) win.webContents.send(topic, value);
 };
@@ -114,7 +118,21 @@ function serve() {
     callback(!!trusted(contents) && permission === 'media' && !details.mediaTypes?.includes('video'));
   });
 }
+function flashInsertedBadge() {
+  if (!badge || !win || win.isFocused() || busy) return;
+  clearTimeout(badgeTimer);
+  const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  badge.setPosition(Math.round(d.x + (d.width - 200) / 2), d.y + d.height - 94);
+  badge.webContents.send('badge', 'inserted');
+  badge.showInactive();
+  badgeTimer = setTimeout(() => {
+    badgeTimer = null;
+    if (!busy) badge.hide();
+  }, 950);
+}
 function indicator(state) {
+  clearTimeout(badgeTimer);
+  badgeTimer = null;
   if (!state) macDictation?.finish();
   indicatorState = state;
   const capture = state === 'listening' || state === 'locked';
@@ -145,8 +163,33 @@ function gesture(type, message) {
   }
   send('shortcut', type);
 }
+function syncMacPasteSettings(settings) {
+  macPasteMode = ['smart', 'paste', 'direct'].includes(settings?.macPasteMode)
+    ? settings.macPasteMode
+    : 'smart';
+  macRestoreClipboard = settings?.macRestoreClipboard !== false;
+  const delay = Number(settings?.macPasteDelay);
+  macPasteDelay = [250, 350, 500, 1000].includes(delay) ? delay : 350;
+}
+function updateMacDictation(settings) {
+  syncMacPasteSettings(settings);
+  if (!macDictation) return undefined;
+  const key = settings?.macKey || 'Fn';
+  const insert = settings?.macFn === true;
+  const handsFree = settings?.macHandsFree !== false;
+  const custom = settings?.macCustomShortcut || null;
+  const active = key !== 'Off' && (key !== 'Custom' || !!custom);
+  return macDictation.enable(active, active ? key : 'Fn', { insert, handsFree, custom });
+}
 function bind(key, command) {
   commandDeadline = 0;
+  if (mac) {
+    globalShortcut.unregisterAll();
+    commandKey = '';
+    allowSelection = false;
+    connected = false;
+    return { connected, commandKey };
+  }
   const fn = typeof key === 'string' && /^F(?:[6-9]|1[01])$/.test(key);
   const volume = windows && ['VolumeUp', 'VolumeDown'].includes(key);
   if (!fn && !volume && key !== 'Off') throw new Error('Choose an available talk key.');
@@ -198,7 +241,7 @@ function routes() {
     clipboardFallback = data.settings?.clipboardFallback === true;
     const key = data.settings?.key || 'F8';
     const status = await bind(key, data.settings?.selection);
-    const macStatus = macDictation?.enable(data.settings?.macFn === true, data.settings?.macKey);
+    const macStatus = updateMacDictation(data.settings);
     return {
       platform: process.platform,
       secure: vault.secure,
@@ -213,7 +256,7 @@ function routes() {
     vault.write(data);
     pasteEnabled = data.settings?.paste === true;
     clipboardFallback = data.settings?.clipboardFallback === true;
-    macDictation?.enable(data.settings?.macFn === true, data.settings?.macKey);
+    updateMacDictation(data.settings);
   });
   handle('login', (enabled) => {
     if (enabled === undefined) return login.read();
@@ -274,7 +317,62 @@ function routes() {
       systemPreferences.isTrustedAccessibilityClient(true);
   });
   handle('ignoreMac', () => macDictation?.finish());
-  handle('insertMac', (id, text) => macDictation?.insert(id, text) ?? false);
+  handle('insertMac', async (id, text) => {
+    if (!macDictation) return false;
+    const ok = await macDictation.insertWithFallback(
+      id,
+      text,
+      async (_target, post) => {
+        const shouldRestore = macRestoreClipboard;
+        let prevText = '';
+        if (shouldRestore) {
+          try {
+            prevText = String((await clipboard.readText()) ?? '');
+          } catch {
+            prevText = '';
+          }
+        }
+        await clipboard.writeText(text);
+        try {
+          await new Promise((r) => setTimeout(r, 60));
+          if ((await post()) !== true) return false;
+          if (shouldRestore) {
+            await new Promise((r) => setTimeout(r, macPasteDelay));
+          } else {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          return true;
+        } finally {
+          if (shouldRestore) {
+            try {
+              const current = String((await clipboard.readText()) ?? '');
+              // Only restore if the user has not copied something else in the meantime.
+              if (current === text) {
+                if (prevText) {
+                  await clipboard.writeText(prevText);
+                } else {
+                  await clipboard.clear();
+                }
+              }
+            } catch {
+              // Ignore clipboard restore errors.
+            }
+          }
+        }
+      },
+      { pasteMode: macPasteMode },
+    );
+    if (ok) flashInsertedBadge();
+    return ok;
+  });
+  handle('pauseMac', (paused) => {
+    if (mac) macDictation?.pause(paused === true);
+  });
+  handle('readMacModifiers', () =>
+    mac && macDictation
+      ? macDictation.modifiers()
+      : { fn: false, ctrl: false, option: false, shift: false, cmd: false },
+  );
   handle('selection', (id) => {
     const granted = !pauses.size && allowSelection && Date.now() < commandDeadline;
     commandDeadline = 0;
@@ -354,9 +452,11 @@ async function boot() {
   if (mac) {
     badge.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     macDictation = createMacDictation({
-      permission: () => {
+      permission: (needsAccessibility) => {
         if (systemPreferences.getMediaAccessStatus('microphone') !== 'granted') return 'microphone';
-        return systemPreferences.isTrustedAccessibilityClient(false) ? 'ready' : 'accessibility';
+        if (needsAccessibility && !systemPreferences.isTrustedAccessibilityClient(false))
+          return 'accessibility';
+        return 'ready';
       },
       blocked: () => busy || quitting || pauses.size > 0,
       shortcut: gesture,
