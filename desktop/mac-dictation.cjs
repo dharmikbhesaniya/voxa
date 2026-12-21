@@ -72,6 +72,8 @@ function createMacDictation({
     insertEnabled = true,
     handsFreeEnabled = true,
     paused = false,
+    generation = 0,
+    delivering = false,
     mode = 'idle',
     awaitingRelease = false,
     held = false;
@@ -86,6 +88,7 @@ function createMacDictation({
     target = undefined;
   }
   function stop() {
+    generation++;
     if (active) shortcut('cancel');
     finish();
     clear(timer);
@@ -124,7 +127,7 @@ function createMacDictation({
     }
   }
   function start(nextMode) {
-    if (active || blocked() || refresh() !== 'ready') return;
+    if (delivering || active || blocked() || refresh() !== 'ready') return;
     target = insertEnabled ? native.capture() : null;
     if (!target && insertEnabled && !key.startsWith('Volume')) target = native.captureAny?.() || null;
     // Ordinary volume adjustments outside an editor must not record.
@@ -239,7 +242,8 @@ function createMacDictation({
     return refresh();
   }
   function insert(id, text) {
-    if (!insertEnabled || !token || id !== token || !active || held || awaitingRelease) return false;
+    if (delivering || !insertEnabled || !token || id !== token || !active || held || awaitingRelease)
+      return false;
     try {
       if (
         typeof text !== 'string' ||
@@ -257,86 +261,91 @@ function createMacDictation({
       finish();
     }
   }
-  async function insertWithFallback(id, text, pasteFn, options = {}) {
-    if (!insertEnabled || !token || id !== token || !active || held || awaitingRelease) return false;
-    const pasteMode = ['smart', 'paste', 'direct'].includes(options.pasteMode)
-      ? options.pasteMode
-      : 'smart';
+  function available(bridge) {
+    return enabled && insertEnabled && !paused && native === bridge && permission(true) === 'ready';
+  }
+  async function deliver(bridge, destination, text, pasteFn, options, valid) {
+    const pasteMode = options.pasteMode ?? 'smart';
+    if (!['smart', 'paste', 'direct'].includes(pasteMode)) return false;
     const pressEnter = options.pressEnter === true;
-    const hasText = typeof text === 'string' && !!text.trim();
-    try {
-      if (
-        typeof text !== 'string' ||
-        (!hasText && !pressEnter) ||
-        text.length > 200000 ||
-        !enabled ||
-        paused ||
-        permission(true) !== 'ready'
-      )
-        return false;
-
-      // Enter-only trigger (e.g. user said just "enter"): press Return directly without touching clipboard.
-      if (!hasText && pressEnter) {
-        if (native.canPasteTarget?.(target) === true && native.postEnter) {
-          const ok = (await native.postEnter(target)) === true;
-          logInsert('enter-only:', target.app, 'ok:', ok);
-          return ok;
-        }
-        return false;
-      }
-
-      const sendEnter = async () => {
-        if (!pressEnter || !native.postEnter) return;
-        await new Promise((r) => setTimeout(r, 90));
-        const ok = (await native.postEnter(target)) === true;
-        logInsert('postEnter:', target.app, 'ok:', ok);
-      };
-
-      const chromium = CHROMIUM_APP_RE.test(target.app || '');
-      if (pasteMode === 'direct') {
-        if (target.pasteOnly) return false;
-        const ok = native.insert(target, text) === true;
-        if (ok) await sendEnter();
-        return ok;
-      }
-      if (pasteMode === 'smart' && !target.pasteOnly && !chromium && native.insert(target, text) === true) {
-        logInsert('direct AX ok:', target.app);
-        await sendEnter();
-        return true;
-      }
-      if (pasteFn && native.canPasteTarget?.(target) === true) {
-        const ok = (await pasteFn(target, () => native.postPaste(target), sendEnter)) === true;
-        logInsert('paste fallback:', target.app, 'ok:', ok);
-        return ok;
-      }
-      logInsert('cannot paste target:', target.app, 'axFallback:', !!target.axFallback);
+    if (typeof text !== 'string' || text.length > 200000 || text.includes('\0') || !valid())
       return false;
+    if (!text.trim()) {
+      return (
+        pressEnter &&
+        bridge.canPasteTarget?.(destination) === true &&
+        (await bridge.postEnter?.(destination, valid)) === true
+      );
+    }
+
+    const sendEnter = async (current = () => true) => {
+      if (!pressEnter || !bridge.postEnter) return;
+      await new Promise((r) => setTimeout(r, 90));
+      if (valid() && current()) await bridge.postEnter(destination, () => valid() && current());
+    };
+    const direct =
+      !destination.pasteOnly &&
+      (pasteMode === 'direct' ||
+        (pasteMode === 'smart' && !CHROMIUM_APP_RE.test(destination.app || '')));
+    if (direct && bridge.insert(destination, text) === true) {
+      await sendEnter();
+      return true;
+    }
+    if (pasteMode === 'direct' || !pasteFn || bridge.canPasteTarget?.(destination) !== true)
+      return false;
+    const post = (current = () => true) =>
+      valid() && current() && bridge.postPaste(destination, () => valid() && current());
+    return (await pasteFn(destination, post, sendEnter)) === true;
+  }
+
+  async function insertWithFallback(id, text, pasteFn, options = {}) {
+    if (delivering || !insertEnabled || !token || id !== token || !active || held || awaitingRelease)
+      return false;
+    const bridge = native;
+    delivering = true;
+    try {
+      return await deliver(
+        bridge,
+        target,
+        text,
+        pasteFn,
+        options,
+        () => token === id && active && available(bridge),
+      );
     } catch (err) {
       logInsert('error:', err?.message || err);
       return false;
     } finally {
-      finish();
+      delivering = false;
+      if (token === id) finish();
     }
   }
-  function savePasteboard() {
-    return native?.savePasteboard?.() || null;
+
+  // The main process supplies its own last transcript. This action never
+  // grants the renderer an insertion token or replays a submit keyword.
+  async function insertLast(text, pasteFn, { pasteMode = 'smart' } = {}) {
+    const bridge = native;
+    const started = generation;
+    const valid = () => generation === started && !active && !held && !blocked() && available(bridge);
+    if (delivering || !bridge || !valid() || typeof text !== 'string' || !text.trim()) return false;
+    delivering = true;
+    let destination;
+    try {
+      destination = bridge.capture() || (pasteMode !== 'direct' && bridge.captureAny?.());
+      if (!destination) return false;
+      return await deliver(bridge, destination, text, pasteFn, { pasteMode }, valid);
+    } catch {
+      return false;
+    } finally {
+      delivering = false;
+      if (destination) bridge.release(destination);
+    }
   }
-  function writeTransientText(text) {
-    return native?.writeTransientText?.(text) ?? null;
-  }
-  function restorePasteboard(snapshot, expectedChangeCount) {
-    return native?.restorePasteboard?.(snapshot, expectedChangeCount) ?? false;
-  }
-  function captureFrontmost() {
-    native ??= access();
-    return native.capture?.() || native.captureAny?.() || null;
-  }
-  function postPasteTarget(targetRef) {
-    if (!targetRef || !native) return false;
-    return native.postPaste?.(targetRef) ?? false;
-  }
-  function releaseTarget(targetRef) {
-    if (targetRef && native) native.release?.(targetRef);
+
+  function pasteboard() {
+    if (!native || !available(native)) return null;
+    const { savePasteboard, writeTransientText, restorePasteboard, pasteboardChangeCount } = native;
+    return { savePasteboard, writeTransientText, restorePasteboard, pasteboardChangeCount };
   }
   function detectMeeting() {
     native ??= access();
@@ -356,12 +365,8 @@ function createMacDictation({
     finish,
     insert,
     insertWithFallback,
-    savePasteboard,
-    writeTransientText,
-    restorePasteboard,
-    captureFrontmost,
-    postPasteTarget,
-    releaseTarget,
+    insertLast,
+    pasteboard,
     detectMeeting,
     modifiers,
     pause,

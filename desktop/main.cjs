@@ -22,6 +22,8 @@ const { createVault } = require('./vault.cjs');
 const { createRewriter } = require('./rewrite.cjs');
 const { createNative } = require('./native.cjs');
 const { createMacDictation } = require('./mac-dictation.cjs');
+const { createMacRepeat } = require('./mac-repeat.cjs');
+const { pasteMacWithRestore, cancelMacPaste } = require('./mac-paste.cjs');
 const { createSpeech } = require('./speech.cjs');
 const { createLogin } = require('./login.cjs');
 const {
@@ -78,7 +80,8 @@ let connected = false,
   macPasteMode = 'smart',
   macRestoreClipboard = true,
   macPasteDelay = 350,
-  lastTranscript = '',
+  macInsertEnabled = false,
+  meetingId = null,
   badgeTimer = null;
 const send = (topic, value) => {
   if (win && !win.isDestroyed()) win.webContents.send(topic, value);
@@ -161,8 +164,17 @@ function indicator(state) {
   }
   tray.setToolTip(capture ? 'Voxa is listening' : busy ? 'Voxa is working' : 'Voxa Local');
 }
+// Forced stops discard samples even if the UI has already disappeared.
+function discardMeeting() {
+  meetingId = null;
+  const warn = () => send('error-message', 'Could not confirm system audio stopped. Quit Voxa.');
+  loopback?.stop().then((result) => {
+    if (result.stopped === false) warn();
+  }, warn);
+}
 function gesture(type, message) {
   if ((quitting || pauses.size) && type !== 'cancel') return;
+  if (type === 'cancel' && meetingId) discardMeeting();
   if (type === 'unavailable') {
     connected = false;
     send('error-message', message);
@@ -187,13 +199,14 @@ function updateMacDictation(settings) {
   const handsFree = settings?.macHandsFree !== false;
   const custom = settings?.macCustomShortcut || null;
   const active = key !== 'Off' && (key !== 'Custom' || !!custom);
-  return macDictation.enable(active, active ? key : 'Fn', { insert, handsFree, custom });
+  const status = macDictation.enable(active, active ? key : 'Fn', { insert, handsFree, custom });
+  macInsertEnabled = active && insert && status !== 'off' && status !== 'error';
+  macRepeat.configure(macInsertEnabled && status === 'ready');
+  return status;
 }
 function bind(key, command) {
   commandDeadline = 0;
   if (mac) {
-    globalShortcut.unregisterAll();
-    registerPasteLastHotkey();
     commandKey = '';
     allowSelection = false;
     connected = false;
@@ -231,79 +244,27 @@ function bind(key, command) {
   };
   return go();
 }
-function registerPasteLastHotkey() {
-  if (!mac) return;
-  try {
-    const accel = 'Control+Command+V';
-    if (!globalShortcut.isRegistered(accel)) {
-      globalShortcut.register(accel, () => {
-        pasteLastTranscript().catch(() => {});
-      });
-    }
-  } catch {
-    // Non-fatal if another app owns Ctrl+Cmd+V.
-  }
+function canInsert() {
+  return macInsertEnabled && !quitting && pauses.size === 0;
 }
-async function pasteMacWithRestore(text, post, { pressEnter = false, sendEnter = null } = {}) {
-  const shouldRestore = macRestoreClipboard;
-  const snapshot = shouldRestore && macDictation ? macDictation.savePasteboard() : null;
-  let expectedChangeCount = macDictation ? macDictation.writeTransientText(text) : null;
-  let usedElectronClipboard = false;
-  if (expectedChangeCount === null) {
-    usedElectronClipboard = true;
-    await clipboard.writeText(text);
-  }
-  try {
-    await new Promise((r) => setTimeout(r, 60));
-    if ((await post()) !== true) return false;
-    if (pressEnter && sendEnter) {
-      await sendEnter();
-      if (shouldRestore) await new Promise((r) => setTimeout(r, Math.max(80, macPasteDelay - 90)));
-    } else if (shouldRestore) {
-      await new Promise((r) => setTimeout(r, macPasteDelay));
-    } else {
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    return true;
-  } finally {
-    if (shouldRestore) {
-      try {
-        if (snapshot && !snapshot.skipped && expectedChangeCount !== null && macDictation) {
-          macDictation.restorePasteboard(snapshot, expectedChangeCount);
-        } else if (usedElectronClipboard) {
-          const current = String((await clipboard.readText()) ?? '');
-          if (current === text && snapshot?.items?.length === 1) {
-            const plain = snapshot.items[0].find((e) => e.uti === 'public.utf8-plain-text');
-            if (plain) await clipboard.writeText(plain.data.toString('utf8'));
-          }
-        }
-      } catch {
-        // Ignore clipboard restore errors.
-      }
-    }
-    if (snapshot?.items) {
-      for (const entries of snapshot.items) for (const e of entries) e.data.fill(0);
-    }
-  }
+function pasteWithPolicy(text, post, options = {}) {
+  const mode = macPasteMode;
+  return pasteMacWithRestore(macDictation, text, post, {
+    ...options,
+    restore: macRestoreClipboard,
+    delay: macPasteDelay,
+    mayPaste: () => canInsert() && mode !== 'direct' && mode === macPasteMode,
+  });
 }
-async function pasteLastTranscript() {
-  if (!mac || !lastTranscript || quitting || pauses.size || busy) return false;
-  if (!macDictation) return false;
-  const target = macDictation.captureFrontmost();
-  if (!target) {
-    await clipboard.writeText(lastTranscript);
-    show();
-    send('error-message', 'Copied last transcript. No active text input was focused.');
-    return false;
-  }
-  try {
-    const ok = await pasteMacWithRestore(lastTranscript, () => macDictation.postPasteTarget(target));
-    if (ok) flashInsertedBadge('inserted');
-    return ok;
-  } finally {
-    macDictation.releaseTarget(target);
-  }
-}
+const macRepeat = createMacRepeat({
+  shortcuts: globalShortcut,
+  blocked: () => !canInsert() || busy || !macDictation,
+  insert: (text) =>
+    macDictation.insertLast(text, (_target, post) => pasteWithPolicy(text, post), {
+      pasteMode: macPasteMode,
+    }),
+  inserted: () => flashInsertedBadge('inserted'),
+});
 function routes() {
   const handle = (topic, fn) =>
     ipcMain.handle(topic, async (e, ...args) => {
@@ -358,7 +319,8 @@ function routes() {
       const current = login.read();
       if (current.enabled || current.pending) login.set(false);
       macDictation?.enable(false);
-      lastTranscript = '';
+      macInsertEnabled = false;
+      macRepeat.configure(false);
       vault.clear();
       return true;
     }
@@ -374,8 +336,23 @@ function routes() {
     speech.cancel();
     writer.cancel();
   });
-  handle('indicate', (state) => {
+  handle('indicate', (state, id) => {
     if (!['', 'starting', 'listening', 'working', 'locked'].includes(state)) return;
+    if (id !== undefined) {
+      if (typeof id !== 'string' || !id || id.length > 64) return;
+      if (state === 'starting') {
+        if (busy || quitting || pauses.size || !win.isVisible()) {
+          send('shortcut', 'cancel');
+          return;
+        }
+        meetingId = id;
+      } else if (state && id !== meetingId) return;
+      if (!state) {
+        if (meetingId && id !== meetingId) return;
+        // Recover if the renderer could not complete its scoped stop.
+        if (meetingId) discardMeeting();
+      }
+    }
     if (!state) commandDeadline = 0;
     indicator(state);
   });
@@ -401,30 +378,33 @@ function routes() {
   });
   handle('ignoreMac', () => macDictation?.finish());
   handle('insertMac', async (id, text, options = {}) => {
-    if (!macDictation) return false;
+    if (!macDictation || !canInsert()) return false;
     const pressEnter = options?.pressEnter === true;
-    if (typeof text === 'string' && text.trim()) lastTranscript = text;
     const ok = await macDictation.insertWithFallback(
       id,
       text,
-      (_target, post, sendEnter) => pasteMacWithRestore(text, post, { pressEnter, sendEnter }),
+      (_target, post, sendEnter) => pasteWithPolicy(text, post, { pressEnter, sendEnter }),
       { pasteMode: macPasteMode, pressEnter },
     );
     if (ok) flashInsertedBadge(pressEnter ? 'sent' : 'inserted');
     return ok;
   });
   handle('setLastTranscript', (text) => {
-    if (typeof text === 'string' && text.length <= 200000) lastTranscript = text;
+    if (canInsert()) macRepeat.remember(text);
   });
-  handle('pasteLast', () => pasteLastTranscript());
+  handle('pasteLast', macRepeat.repeat);
   handle('detectMeeting', () => ({
     meeting: mac && macDictation ? macDictation.detectMeeting() : null,
     loopbackAvailable: !!loopback?.available(),
   }));
-  handle('startMeetingLoopback', () => loopback?.start() ?? { started: false, error: 'Unavailable.' });
-  handle('stopMeetingLoopback', () => {
-    const res = loopback?.stop() ?? { samples: new Float32Array(0), peakLevel: 0, ready: false, error: '' };
-    return res;
+  handle('startMeetingLoopback', (id) => {
+    if (!mac || !id || id !== meetingId || indicatorState !== 'starting' || quitting || pauses.size)
+      return { started: false, error: 'Meeting cancelled.' };
+    return loopback.start(id);
+  });
+  handle('stopMeetingLoopback', (id) => {
+    if (!id || id !== meetingId) return { stopped: true, ready: false };
+    return loopback.stop(id);
   });
   handle('mergeMeetingSegments', (youSegs, othersSegs) => mergeSegments(youSegs, othersSegs));
   handle('summarizeMeeting', (params = {}) =>
@@ -480,7 +460,10 @@ async function boot() {
   writer = createRewriter();
   speech = createSpeech(path.join(dir, 'models'), (p) => send('progress', p));
   native = createNative({ onEvent: gesture });
-  loopback = createLoopbackRecorder({ onLevel: (level) => send('meeting-level', level) });
+  loopback = createLoopbackRecorder({
+    onLevel: (level, id) => send('meeting-level', { level, id }),
+    onError: (error, id) => send('meeting-level', { error, id }),
+  });
   serve();
   routes();
   const icon = nativeImage.createFromPath(path.join(__dirname, '../src/mark.png'));
@@ -532,7 +515,10 @@ async function boot() {
       },
       blocked: () => busy || quitting || pauses.size > 0,
       shortcut: gesture,
-      statusChanged: (status) => send('mac-status', status),
+      statusChanged: (status) => {
+        macRepeat.configure(macInsertEnabled && status === 'ready');
+        send('mac-status', status);
+      },
     });
   }
   if (mac || windows) {
@@ -545,7 +531,8 @@ async function boot() {
         pauses.add(begin);
         commandDeadline = 0;
         macDictation?.pause(true);
-        if (busy) gesture('cancel');
+        macRepeat.remember('');
+        gesture('cancel');
       });
       powerMonitor.on(end, () => {
         pauses.delete(begin);
@@ -564,7 +551,7 @@ async function boot() {
         ? [
             {
               label: 'Paste last transcript (Ctrl+Cmd+V)',
-              click: () => pasteLastTranscript().catch(() => {}),
+              click: macRepeat.repeat,
             },
           ]
         : []),
@@ -577,7 +564,7 @@ async function boot() {
   win.on('close', (e) => {
     if (!quitting) {
       e.preventDefault();
-      if (busy) gesture('cancel');
+      gesture('cancel');
       win.hide();
     }
   });
@@ -585,7 +572,14 @@ async function boot() {
   win.on('blur', () => {
     if (busy) indicator(indicatorState);
   });
+  win.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
+    if (isMainFrame && !isSameDocument && meetingId) {
+      discardMeeting();
+      indicator('');
+    }
+  });
   win.webContents.on('render-process-gone', () => {
+    discardMeeting();
     native.stop();
     speech.cancel();
     writer.cancel();
@@ -607,10 +601,11 @@ else {
   });
   app.on('before-quit', () => {
     quitting = true;
-    lastTranscript = '';
+    macRepeat.configure(false);
     globalShortcut.unregisterAll();
+    cancelMacPaste(macDictation);
     macDictation?.enable(false);
-    loopback?.stop();
+    discardMeeting();
     native?.stop();
     speech?.close();
     writer?.cancel();

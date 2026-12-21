@@ -41,9 +41,18 @@ jobs:
         run: |
           app="dist/mac-arm64/Voxa Local.app"
           test -f "$app/Contents/Resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/darwin/arm64/onnxruntime_binding.node"
-          test -f "dist/Voxa-Local-$(node -p 'require("./package.json").version')-macOS-arm64.zip"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/Voxa Local"
+          helper="$app/Contents/Resources/desktop/mac/voxa-loopback"
+          test -x "$helper"
+          lipo "$helper" -verify_arch arm64
+          lipo "$app/Contents/MacOS/Voxa Local" -verify_arch arm64
+          codesign --verify --deep --strict --verbose=1 "$app"
+          plutil -extract NSAudioCaptureUsageDescription raw "$app/Contents/Info.plist"
           plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist"
+          node scripts/smoke.mjs --executable "$app/Contents/MacOS/Voxa Local"
+          cd dist
+          zip="Voxa-Local-$(node -p 'require("../package.json").version')-macOS-arm64.zip"
+          unzip -tq "$zip"
+          shasum -a 256 "$zip" | tee "$zip.sha256"
       - name: Check packaged Linux app with a clean profile
         if: runner.os == 'Linux'
         run: xvfb-run -a node scripts/smoke.mjs --executable dist/linux-unpacked/voxa-local
@@ -57,6 +66,7 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/*-macOS-arm64.zip
+            dist/*-macOS-arm64.zip.sha256
             dist/*.tar.gz
             dist/*.AppImage
           if-no-files-found: error

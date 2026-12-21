@@ -499,7 +499,7 @@ export function renderSettings(container, api) {
       shortcuts,
       'macPasteMode',
       'Paste method',
-      'Smart uses direct Accessibility insertion in native apps and safe Cmd + V with clipboard restore in Electron/web apps like Antigravity IDE, VS Code, and Chrome.',
+      'Smart tries direct insertion in native apps and can paste with Command + V. Direct only keeps the clipboard untouched, including when repeating a transcript.',
       {
         smart: 'Smart (Direct + Paste)',
         paste: 'Always paste (Cmd + V)',
@@ -863,7 +863,7 @@ export function renderSettings(container, api) {
     privacy,
     'history',
     'Dictation history',
-    'Keep finished text locally for the period you choose.',
+    'Keep dictated text and finished selection edits locally. Original selections stay out of history. Rewritten dictations include the earlier draft for undo.',
     {
       off: 'Off',
       day: '24 hours',

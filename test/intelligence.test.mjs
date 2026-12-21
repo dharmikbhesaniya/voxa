@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { initialData, transcript } from '../src/session.mjs';
 import {
   commands,
   formatText,
@@ -238,23 +239,25 @@ test('app/domain taxonomy recognizes bundle IDs, browser hosts, and new style pr
 });
 
 test('smartParagraphs splits on silence gaps, topic-shift cues, and long prose with guards', () => {
-  const byGap = smartParagraphs('First paragraph has enough words to stand alone.', {
-    style: 'natural',
-    segments: [
-      { text: 'First paragraph has enough words to stand alone.', gapBeforeMs: 0 },
-      { text: 'Second paragraph begins after a long pause.', gapBeforeMs: 2800 },
-    ],
-  });
-  assert.equal(byGap, 'First paragraph has enough words to stand alone.\n\nSecond paragraph begins after a long pause.');
+  const first = 'First paragraph has enough words to stand alone.';
+  const second = 'Second paragraph begins after a long pause.';
+  const segments = [
+    { text: first, gapBeforeMs: 0 },
+    { text: second, gapBeforeMs: 2800 },
+  ];
+  assert.equal(smartParagraphs(first + ' ' + second, { segments }), first + '\n\n' + second);
+  // Timing metadata may not restore words that the transcript doesn't contain.
+  assert.equal(smartParagraphs(first, { segments }), first);
 
-  const incomplete = smartParagraphs('We went to the store because', {
-    style: 'natural',
+  const before = 'We went to the store early this morning because';
+  const after = 'we needed fresh coffee beans today.';
+  const incomplete = smartParagraphs(before + ' ' + after, {
     segments: [
-      { text: 'We went to the store because', gapBeforeMs: 0 },
-      { text: 'we needed fresh coffee beans today.', gapBeforeMs: 3000 },
+      { text: before, gapBeforeMs: 0 },
+      { text: after, gapBeforeMs: 3000 },
     ],
   });
-  assert.ok(!incomplete.includes('\n\n'));
+  assert.equal(incomplete, before + ' ' + after);
 
   const topic = smartParagraphs(
     'We reviewed the entire launch checklist for the new release today and every test passed without any issues. On another note, the marketing team needs updated screenshots before Friday morning.',
@@ -270,4 +273,87 @@ test('smartParagraphs splits on silence gaps, topic-shift cues, and long prose w
     formatText('hello world\nsecond line', { targetRole: 'AXSearchField', style: 'natural' }),
     'Hello world. Second line.',
   );
+});
+
+test('speech timing preserves dictionary words, literal snippets, and spoken paragraphs', () => {
+  const data = initialData({
+    dictionary: [{ from: 'vox a', to: 'Voxa' }],
+    snippets: [{ from: 'my signature', to: 'Best, Alex' }],
+  });
+  const segments = [
+    { text: 'um please send the vox a update to the customer by Friday', gapBeforeMs: 0 },
+    { text: 'new paragraph my signature', gapBeforeMs: 2800 },
+  ];
+  const raw = segments.map((segment) => segment.text).join(' ');
+  const timed = transcript(raw, data, '', '', { segments }).text;
+  assert.equal(timed, 'Please send the Voxa update to the customer by Friday.\n\nBest, Alex');
+  assert.equal(timed, transcript(raw, data, '', '').text);
+});
+
+test('a real pause survives earlier cleanup, followed by a correction and a literal snippet', () => {
+  const segments = [
+    { text: 'um send the vox a status report to our customer by Friday', gapBeforeMs: 0 },
+    { text: 'remind me at 2 actually 3 new line my signature', gapBeforeMs: 2800 },
+  ];
+  const raw = segments.map((s) => s.text).join(' ');
+  const options = {
+    segments,
+    dictionary: [{ from: 'vox a', to: 'Voxa' }],
+    snippets: [{ from: 'my signature', to: 'Alex, new line $&' }],
+  };
+  assert.equal(
+    formatText(raw, options),
+    'Send the Voxa status report to our customer by Friday.\n\nRemind me at 3.\nAlex, new line $&',
+  );
+  assert.equal(
+    formatText(raw, { ...options, autoParagraphs: false }),
+    formatText(raw, { ...options, segments: null }),
+  );
+  assert.equal(formatText(raw, { ...options, style: 'verbatim' }), raw);
+});
+
+test('pauses keep commands, corrections, literal phrases and list items intact', () => {
+  const options = {
+    dictionary: [{ from: 'vox a', to: 'Voxa' }],
+    snippets: [{ from: 'my signature', to: 'Regards, Alex' }],
+  };
+  for (const [left, right] of [
+    ['please send the full update to the customer new', 'line my signature press enter'],
+    ['we should meet at the station tomorrow at five', 'actually six in the morning'],
+    ['please send a new update today about vox', 'a before you leave'],
+    ['please send the following changes to everyone under my', 'signature'],
+    ['please leave the original report available for the legal team.', 'scratch that. Send the draft.'],
+    ['one take the recycling out on Tuesday morning before work', 'and collect mail two buy milk three walk dogs'],
+  ]) {
+    const segments = [
+      { text: left },
+      { text: right, gapBeforeMs: 2900 },
+    ];
+    const raw = left + ' ' + right;
+    assert.equal(formatText(raw, { ...options, segments }), formatText(raw, options));
+  }
+});
+
+test('ambiguous or stale segment boundaries cannot overwrite a corrected transcript', () => {
+  const first = 'um I will repeat the same words here and here';
+  const second = 'and here are the notes';
+  const raw = first + ' ' + second;
+  const baseline = formatText(raw);
+  for (const part of [second, 'stale text from another message', 42, null]) {
+    const segments = [
+      { text: first },
+      { text: part, gapBeforeMs: 2900 },
+    ];
+    assert.equal(formatText(raw, { segments }), baseline);
+  }
+});
+
+test('email closings preserve qualifiers, punctuation and genuine signatures', () => {
+  const email = (closing) => formatText('I have to go now ' + closing, { style: 'email' });
+  assert.equal(email('thanks again'), 'I have to go now.\n\nThanks again.');
+  assert.equal(email('thanks everyone'), 'I have to go now.\n\nThanks everyone.');
+  assert.equal(email('thanks, everyone!'), 'I have to go now.\n\nThanks, everyone!');
+  assert.equal(email('thank you all'), 'I have to go now.\n\nThank you all.');
+  assert.equal(email('thanks, Alex'), 'I have to go now.\n\nThanks,\nAlex.');
+  assert.equal(email('kind regards ana-maría'), 'I have to go now.\n\nKind regards,\nAna-maría.');
 });

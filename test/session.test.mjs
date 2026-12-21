@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   initialData,
+  historyEntry,
   prune,
   count,
   speechOptions,
@@ -290,10 +291,13 @@ test('trigger keywords match only at end, respect negation, and handle enter-onl
     assert.deepEqual(extractTriggerEnter(phrase, phrase, on), { text: phrase, pressEnter: false });
   }
   // Sentence break or comma pause turns the trailing word into a command cleanly
-  assert.deepEqual(extractTriggerEnter('Is it working or not? Enter.', 'Is it working or not? Enter.', on), {
-    text: 'Is it working or not?',
-    pressEnter: true,
-  });
+  assert.deepEqual(
+    extractTriggerEnter('Is it working or not? Enter.', 'Is it working or not? Enter.', on),
+    {
+      text: 'Is it working or not?',
+      pressEnter: true,
+    },
+  );
   assert.deepEqual(extractTriggerEnter('I want to send it. Send.', 'I want to send it. Send.', on), {
     text: 'I want to send it.',
     pressEnter: true,
@@ -310,4 +314,27 @@ test('trigger keywords match only at end, respect negation, and handle enter-onl
     text: 'Hello world enter.',
     pressEnter: false,
   });
+});
+
+test('selection edits retain only the finished text while dictated drafts keep undo', () => {
+  const edited = { text: 'Approved', time: 42, seconds: 1, aiEdited: true };
+  const input = { ...edited, rawText: 'confidential source selection', style: 'command' };
+  assert.deepEqual(historyEntry(input), { ...edited, style: 'command' });
+  assert.deepEqual(historyEntry({ ...input, style: 'natural' }), { ...input, style: 'natural' });
+  assert.equal(Object.hasOwn(historyEntry({ ...input, aiEdited: false }), 'rawText'), false);
+});
+
+test('a previously saved selection is removed even when history has no expiration', () => {
+  for (const history of ['keep', 'day']) {
+    const edited = { text: 'Revised', style: 'command', time: 123, aiEdited: true };
+    const dictated = { text: 'Finished', style: 'natural', time: 123, rawText: 'draft' };
+    const data = initialData({
+      settings: { history },
+      history: [{ ...edited, rawText: 'discard this private selection' }, dictated],
+    });
+    assert.equal(prune(data, 124), true);
+    assert.deepEqual(data.history, [edited, dictated]);
+    assert.equal(JSON.stringify(data).includes('discard this private selection'), false);
+    assert.equal(prune(data, 124), false);
+  }
 });

@@ -69,7 +69,9 @@ function mergeSegments(youSegs = [], othersSegs = []) {
 }
 
 function formatTranscript(segments = []) {
-  return segments.map((s) => '[' + formatTimestamp(s.startMs) + '] ' + s.speaker + ': ' + s.text).join('\n');
+  return segments
+    .map((s) => '[' + formatTimestamp(s.startMs) + '] ' + s.speaker + ': ' + s.text)
+    .join('\n');
 }
 
 const STOPWORDS = new Set([
@@ -126,10 +128,12 @@ const STOPWORDS = new Set([
   'didn',
 ]);
 
-const DECISION_RE = /\b(?:decided|agreed|approved|confirmed|let['’]?s go with|stick with|final decision|we chose)\b/i;
+const DECISION_RE =
+  /\b(?:decided|agreed|approved|confirmed|let['’]?s go with|stick with|final decision|we chose)\b/i;
 const ACTION_RE =
   /\b(?:action item|todo|to-do|follow up|i['’]ll|we['’]ll|will send|will share|will update|will check|need to|needs to|must finish|let['’]s send|let['’]s schedule|can you)\b/i;
-const DUE_RE = /\b(?:by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|next week|end of day|eod|end of week|eow|\d{1,2}\/\d{1,2})|tomorrow|next week)\b/i;
+const DUE_RE =
+  /\b(?:by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|next week|end of day|eod|end of week|eow|\d{1,2}\/\d{1,2})|tomorrow|next week)\b/i;
 
 function summarizeDeterministic(segments = [], durationSeconds = 0) {
   const decisions = [];
@@ -166,7 +170,10 @@ function summarizeDeterministic(segments = [], durationSeconds = 0) {
     .map(([word]) => word);
 
   const mins = Math.max(1, Math.round(durationSeconds / 60));
-  const lead = segments.slice(0, 3).map((s) => s.text).join(' ');
+  const lead = segments
+    .slice(0, 3)
+    .map((s) => s.text)
+    .join(' ');
   const excerpt = lead.length > 260 ? lead.slice(0, 257).trimEnd() + '…' : lead;
   const parts = [];
   if (otherTurns > 0) {
@@ -272,7 +279,8 @@ async function summarizeMeeting({ model = '', segments = [], durationSeconds = 0
       // Reuse writer.models() check to guarantee local weights only.
       if (writer) {
         const available = await writer.models();
-        if (!available.includes(model)) throw new Error('Selected Ollama model is not installed locally.');
+        if (!available.includes(model))
+          throw new Error('Selected Ollama model is not installed locally.');
       }
       const res = await postOllamaJson({
         model,
@@ -351,92 +359,203 @@ function meetingToMarkdown(meeting) {
   return lines.join('\n');
 }
 
-function createLoopbackRecorder({ onLevel } = {}) {
-  let proc = null;
-  let chunks = [];
-  let totalBytes = 0;
-  let remainder = Buffer.alloc(0);
-  let peakLevel = 0;
-  let ready = false;
-  let errorMsg = '';
+// Each helper owns its audio and its own completion signals. A callback from
+// one process must never read or mutate the next meeting's capture.
+function createLoopbackRecorder({
+  onLevel,
+  onError,
+  launch = spawn,
+  available = () => process.platform === 'darwin' && fs.existsSync(LOOPBACK_BIN()),
+} = {}) {
+  let current;
 
-  function available() {
-    return process.platform === 'darwin' && fs.existsSync(LOOPBACK_BIN());
+  function takeSamples(session, discard) {
+    const samples = new Float32Array(discard ? 0 : session.bytes / 4);
+    const output = Buffer.from(samples.buffer);
+    let offset = 0;
+    for (const chunk of session.chunks) {
+      if (!discard) chunk.copy(output, offset);
+      offset += chunk.length;
+      chunk.fill(0);
+    }
+    session.chunks.length = 0;
+    session.bytes = 0;
+    session.remainder.fill(0);
+    return samples;
   }
 
-  function start() {
-    if (proc) stop();
-    if (!available()) return { started: false, error: 'System audio helper is unavailable on this platform.' };
-    chunks = [];
-    totalBytes = 0;
-    remainder = Buffer.alloc(0);
-    peakLevel = 0;
-    ready = false;
-    errorMsg = '';
+  async function start(id) {
+    if (!id || current)
+      return { started: false, error: 'A system recording is already active or stopping.' };
+    if (!available())
+      return { started: false, error: 'System audio helper is unavailable on this platform.' };
+    let child;
     try {
-      proc = spawn(LOOPBACK_BIN(), [String(process.pid)], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = launch(LOOPBACK_BIN(), [String(process.pid)], { stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
       return { started: false, error: err.message };
     }
-    proc.stdout.on('data', (buf) => {
-      // Hard RAM cap (~60 min at 16 kHz Float32 mono ≈ 230 MB).
-      if (totalBytes >= 16000 * 4 * 3600) return;
-      const combined = remainder.length ? Buffer.concat([remainder, buf]) : buf;
-      const usable = combined.length - (combined.length % 4);
-      if (usable > 0) {
-        const slice = Buffer.from(combined.subarray(0, usable));
-        chunks.push(slice);
-        totalBytes += slice.length;
-        // Measure live RMS level for the Others indicator.
-        const floats = new Float32Array(slice.buffer, slice.byteOffset, slice.length / 4);
-        let power = 0;
-        const step = Math.max(1, Math.floor(floats.length / 200));
-        let count = 0;
-        for (let i = 0; i < floats.length; i += step) {
-          power += floats[i] * floats[i];
-          count++;
-        }
-        const level = Math.min(1, Math.sqrt(power / Math.max(1, count)) * 5);
-        if (level > peakLevel) peakLevel = level;
-        onLevel?.(level);
+    const startup = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const session = {
+      chunks: [],
+      bytes: 0,
+      remainder: Buffer.alloc(0),
+      peakLevel: 0,
+      ready: false,
+      ending: false,
+      exited: false,
+      claimed: false,
+      error: '',
+      id,
+      discard: false,
+      closed: closed.promise,
+      terminate,
+    };
+    current = session;
+    let killTimer, deadline;
+    const startupTimer = setTimeout(
+      () => fail('System audio did not start. Check the recording permission.'),
+      30000,
+    );
+
+    function signal(name) {
+      try {
+        child.kill(name);
+      } catch {
+        // A failed signal is not proof of termination. Escalate or report
+        // the unconfirmed stop unless exit/close arrives.
       }
-      remainder = combined.subarray(usable);
+    }
+
+    function terminate() {
+      if (session.ending) return;
+      session.ending = true;
+      clearTimeout(startupTimer);
+      if (!session.ready) {
+        takeSamples(session, true);
+        closed.promise.then((stopped) =>
+          startup.resolve({
+            started: false,
+            stopped,
+            error: session.error || 'System audio startup cancelled.',
+          }),
+        );
+      }
+      if (session.exited) return;
+      // kill() only sends a signal. Keep this slot occupied until the child
+      // has actually exited, including during cancellation of a permission prompt.
+      killTimer = setTimeout(() => {
+        deadline = setTimeout(() => {
+          session.error =
+            'Could not confirm system audio stopped. Quit Voxa and check recording permissions.';
+          closed.resolve(false);
+        }, 1500);
+        signal('SIGKILL');
+      }, 1500);
+      signal('SIGTERM');
+    }
+
+    function fail(message) {
+      if (session.ending || current !== session) return;
+      session.error = message;
+      terminate();
+      // Preserve any usable audio for the matching stop after a mid-call failure.
+      if (session.ready) onError?.(message, id);
+    }
+
+    function exited(reason) {
+      if (session.exited) return;
+      session.exited = true;
+      clearTimeout(killTimer);
+      clearTimeout(deadline);
+      if (!session.ending)
+        fail(typeof reason === 'string' ? reason : 'System audio recorder exited unexpectedly.');
+      if (current === session && (!session.ready || session.claimed)) current = undefined;
+      closed.resolve(true);
+    }
+
+    child.once('exit', exited);
+    child.once('close', exited);
+    child.on('error', (err) => {
+      if (!child.pid) {
+        // A failed spawn has no process and may never emit exit.
+        exited(err.message);
+      } else fail(err.message);
     });
-    proc.stderr.on('data', (buf) => {
-      const text = buf.toString('utf8').trim();
-      if (text.startsWith('READY:')) ready = true;
-      else if (text.startsWith('ERROR:')) errorMsg = text.slice(6).trim();
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.on('error', (err) => fail(err.message));
+    }
+
+    let status = '';
+    child.stderr.on('data', (buf) => {
+      if (current !== session || session.ending) return;
+      // A single pipe read may contain a partial status line or several.
+      status += buf.toString('utf8');
+      const lines = status.split('\n');
+      status = lines.pop().slice(-1024);
+      for (const line of lines) {
+        if (line.startsWith('ERROR:')) {
+          fail(line.slice(6).trim() || 'System audio could not start.');
+          return;
+        }
+        if (!session.ready && /^READY:[1-9]\d*$/.test(line.trim())) {
+          session.ready = true;
+          clearTimeout(startupTimer);
+          startup.resolve({ started: true, error: '' });
+        }
+      }
     });
-    proc.on('exit', () => {
-      proc = null;
+    child.stdout.on('data', (buf) => {
+      if (current !== session || session.ending) return;
+      const combined = session.remainder.length ? Buffer.concat([session.remainder, buf]) : buf;
+      const usable = combined.length - (combined.length % 4);
+      session.remainder = Buffer.from(combined.subarray(usable));
+      if (!usable) return;
+      if (session.bytes + usable > 16000 * 4 * 3600) {
+        fail('System audio reached the memory limit.');
+        return;
+      }
+      const slice = Buffer.from(combined.subarray(0, usable));
+      session.chunks.push(slice);
+      session.bytes += usable;
+      const floats = new Float32Array(slice.buffer, slice.byteOffset, usable / 4);
+      let power = 0;
+      const step = Math.max(1, Math.floor(floats.length / 200));
+      let count = 0;
+      for (let i = 0; i < floats.length; i += step) {
+        power += floats[i] * floats[i];
+        count++;
+      }
+      const level = Math.min(1, Math.sqrt(power / count) * 5);
+      session.peakLevel = Math.max(session.peakLevel, level);
+      if (session.ready) onLevel?.(level, id);
     });
-    return { started: true, error: '' };
+    return startup.promise;
   }
 
-  function stop() {
-    if (proc) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // Already exited.
-      }
-      proc = null;
+  async function stop(id) {
+    const session = current;
+    if (!session || (id !== undefined && session.id !== id)) {
+      return { samples: new Float32Array(0), peakLevel: 0, ready: false, stopped: true, error: '' };
     }
-    const merged = totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
-    const sampleCount = Math.floor(merged.length / 4);
-    const samples = new Float32Array(sampleCount);
-    if (sampleCount > 0) {
-      const view = new Float32Array(merged.buffer, merged.byteOffset, sampleCount);
-      samples.set(view);
-    }
-    for (const c of chunks) c.fill(0);
-    merged.fill(0);
-    chunks = [];
-    totalBytes = 0;
-    remainder = Buffer.alloc(0);
-    return { samples, peakLevel, ready, error: errorMsg };
+    if (id === undefined) session.discard = true;
+    const alreadyClaimed = session.claimed;
+    session.claimed = true;
+    session.terminate();
+    const confirmed = await session.closed;
+    if (current === session && confirmed) current = undefined;
+    // A forced stop from the host (lock, crash, quit) never exports samples.
+    const samples = alreadyClaimed
+      ? new Float32Array(0)
+      : takeSamples(session, session.discard || !session.ready);
+    return {
+      samples,
+      peakLevel: session.peakLevel,
+      ready: session.ready,
+      stopped: confirmed,
+      error: session.error,
+    };
   }
 
   return { available, start, stop };

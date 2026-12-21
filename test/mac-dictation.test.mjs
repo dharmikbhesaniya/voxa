@@ -52,6 +52,12 @@ function fixture() {
         if (f.releaseDuringCapture) f.held = false;
         return f.target;
       },
+      canPasteTarget: () => true,
+      postPaste: (target, current) => {
+        if (!current()) return false;
+        writes.push({ target, paste: true });
+        return true;
+      },
       insert: (target, text) => {
         if (f.failure) throw new Error('Failed to insert');
         writes.push({ target, text });
@@ -272,10 +278,7 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
   poll(true, 260);
   poll(false, 50);
   const id1 = events[0].target.id;
-  assert.equal(
-    await d.insertWithFallback(id1, 'Hello Antigravity', async (_t, post) => post()),
-    true,
-  );
+  assert.equal(await d.insertWithFallback(id1, 'Hello Antigravity', async (_t, post) => post()), true);
   assert.equal(writes, 0);
   assert.deepEqual(pasted, ['Antigravity IDE']);
 
@@ -285,10 +288,7 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
   poll(true, 260);
   poll(false, 50);
   const id2 = events.at(-2).target.id;
-  assert.equal(
-    await d.insertWithFallback(id2, 'Hello TextEdit', async (_t, post) => post()),
-    true,
-  );
+  assert.equal(await d.insertWithFallback(id2, 'Hello TextEdit', async (_t, post) => post()), true);
   assert.equal(writes, 1);
   assert.deepEqual(pasted, ['Antigravity IDE']);
 
@@ -299,10 +299,7 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
   poll(true, 260);
   poll(false, 50);
   const id3 = events.at(-2).target.id;
-  assert.equal(
-    await d.insertWithFallback(id3, 'Should not paste', async (_t, post) => post()),
-    false,
-  );
+  assert.equal(await d.insertWithFallback(id3, 'Should not paste', async (_t, post) => post()), false);
   assert.equal(released, 3);
   assert.deepEqual(pasted, ['Antigravity IDE']);
 
@@ -333,9 +330,14 @@ test('insertWithFallback uses Cmd+V paste for Antigravity IDE and pasteOnly targ
   poll(false, 50);
   const id5 = events.at(-2).target.id;
   assert.equal(
-    await d.insertWithFallback(id5, '', async () => {
-      throw new Error('should not touch clipboard for enter-only');
-    }, { pressEnter: true }),
+    await d.insertWithFallback(
+      id5,
+      '',
+      async () => {
+        throw new Error('should not touch clipboard for enter-only');
+      },
+      { pressEnter: true },
+    ),
     true,
   );
   assert.equal(pasted.at(-1), 'Antigravity IDE:ENTER');
@@ -515,3 +517,99 @@ for (const reason of ['lock', 'cancel', 'lost permission', 'exception', 'oversiz
     assert.deepEqual(f.writes, []);
   });
 }
+
+test('paste last obeys Direct only, including Chromium, and never falls back to a clipboard write', async () => {
+  const f = fixture();
+  let attempts = 0;
+  const last = () =>
+    f.insertLast(
+      'repeat',
+      () => {
+        attempts++;
+        return true;
+      },
+      { pasteMode: 'direct' },
+    );
+  assert.equal(await last(), false);
+  f.enable(true);
+  f.target = { app: 'Google Chrome' };
+  assert.equal(await last(), true);
+  assert.deepEqual(f.writes, [{ target: f.target, text: 'repeat' }]);
+  f.target = { app: 'Google Chrome', pasteOnly: true };
+  assert.equal(await last(), false);
+  f.target = null;
+  assert.equal(await last(), false);
+  f.target = { app: 'TextEdit' };
+  f.failure = true;
+  assert.equal(await last(), false);
+  assert.equal(attempts, 0);
+  assert.equal(f.released.length, 3);
+});
+
+test('Fn Direct only refuses paste-only destinations and never touches the clipboard', async () => {
+  for (const pasteOnly of [false, true]) {
+    const f = fixture();
+    f.target = { app: 'Google Chrome', pasteOnly };
+    f.enable(true);
+    f.down();
+    f.poll(false);
+    const id = f.events[0].target.id;
+    let attempts = 0;
+    const paste = () => {
+      attempts++;
+      return true;
+    };
+    assert.equal(await f.insertWithFallback(id, 'first', paste, { pasteMode: 'direct' }), !pasteOnly);
+    assert.equal(await f.insertWithFallback(id, 'retry', paste), false);
+    assert.equal(attempts, 0);
+    assert.equal(f.writes.length, pasteOnly ? 0 : 1);
+    assert.equal(f.released.length, 1);
+  }
+});
+
+test('paste last rechecks availability after capture and before dispatch', async () => {
+  for (const reason of ['pause-resume', 'changed permission', 'busy', 'changed ownership']) {
+    const f = fixture();
+    f.target = { app: 'Google Chrome' };
+    f.enable(true);
+    let attempts = 0;
+    const paste = async (_target, post) => {
+      attempts++;
+      if (reason === 'pause-resume') {
+        f.pause(true);
+        f.pause(false);
+      }
+      if (reason === 'changed permission') f.permission = 'accessibility';
+      if (reason === 'busy') f.busy = true;
+      return post(() => reason !== 'changed ownership');
+    };
+    assert.equal(await f.insertLast('repeat', paste), false);
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.released.length, 1);
+  }
+});
+
+test('paste last refuses disabled, paused, busy, untrusted and active dictation states', async () => {
+  const f = fixture();
+  const last = () => f.insertLast('repeat', () => assert.fail('no paste'), { pasteMode: 'smart' });
+  f.enable(true, 'Fn', { insert: false });
+  assert.equal(await last(), false);
+  f.enable(true);
+  f.pause(true);
+  assert.equal(await last(), false);
+  f.pause(false);
+  f.busy = true;
+  assert.equal(await last(), false);
+  f.busy = false;
+  f.permission = 'accessibility';
+  assert.equal(await last(), false);
+  f.permission = 'ready';
+  f.down();
+  f.poll(false);
+  assert.equal(await last(), false);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.insert(f.events[0].target.id, 'current'), true);
+  f.enable(false);
+  assert.equal(await last(), false);
+});

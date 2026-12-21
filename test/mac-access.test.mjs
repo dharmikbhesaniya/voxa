@@ -95,6 +95,9 @@ function fixture() {
     CGEventPostToPid(pid, ev) {
       state.keys.push({ pid, ...ev });
     },
+    CGEventPost(tap, ev) {
+      state.keys.push({ tap, ...ev });
+    },
   };
   const bridge = createMacAccess({
     load: () => ({
@@ -271,6 +274,7 @@ test('a protected, unsupported or unverified target fails closed on capture and 
     Object.assign(state, changed);
     assert.equal(bridge.capture(), null, JSON.stringify(changed));
     assert.equal(bridge.insert(target, 'unsafe'), false);
+    assert.equal(bridge.canPasteTarget(target), false);
     assert.deepEqual(state.writes, []);
     assert.deepEqual(state.keys, []);
     clean();
@@ -289,18 +293,45 @@ test('a change of field, application, caret or selection invalidates the origina
     const target = bridge.capture();
     Object.assign(state, changed);
     assert.equal(bridge.insert(target, 'wrong destination'), false);
+    assert.equal(bridge.canPasteTarget(target), false);
     assert.deepEqual(state.writes, []);
     assert.deepEqual(state.keys, []);
     clean();
   }
 });
 
-test('a failed direct write never retries as typing', () => {
+test('a timed-out direct write never retries as typing or paste', () => {
   const { state, bridge, clean } = fixture();
   state.error = -25204;
-  assert.equal(bridge.insert(bridge.capture(), 'one attempt'), false);
+  const target = bridge.capture();
+  assert.equal(bridge.insert(target, 'one attempt'), false);
+  assert.equal(bridge.canPasteTarget(target), false);
   assert.equal(state.writes.length, 1);
   assert.deepEqual(state.keys, []);
+  clean();
+});
+
+test('paste and Return check ownership at dispatch and never switch fields', async () => {
+  const { state, bridge, clean } = fixture();
+  const target = bridge.capture();
+  assert.equal(bridge.canPasteTarget(target), true);
+  assert.equal(await bridge.postPaste(target, () => false), false);
+  assert.equal(await bridge.postEnter(target, () => false), false);
+  state.focused = 'another field';
+  assert.equal(await bridge.postPaste(target), false);
+  assert.equal(await bridge.postEnter(target), false);
+  assert.deepEqual(state.keys, []);
+  state.focused = 'edit';
+  state.range = [18, 0];
+  assert.equal(await bridge.postPaste(target), false);
+  assert.equal(await bridge.postEnter(target), true);
+  assert.deepEqual(
+    state.keys.map((e) => [e.code, e.down]),
+    [
+      [36, true],
+      [36, false],
+    ],
+  );
   clean();
 });
 
@@ -376,7 +407,14 @@ test('captureAny accepts Chromium editable roles, rejects buttons/password/termi
 
   // Non-input controls are rejected by captureAny
   state.subrole = undefined;
+  state.fail = 'AXSubrole';
+  assert.equal(bridge.canPasteTarget(target), false);
+  state.fail = undefined;
+  state.focused = 'different editor';
+  assert.equal(bridge.canPasteTarget(target), false);
+  state.focused = 'edit';
   state.role = 'AXButton';
+  assert.equal(bridge.canPasteTarget(target), false);
   assert.equal(bridge.captureAny(), null);
 
   // Terminals remain blocked

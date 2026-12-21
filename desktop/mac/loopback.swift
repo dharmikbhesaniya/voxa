@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Foundation
+import Darwin
 
 // Bot-free macOS 14.2+ CoreAudio Process Tap helper.
 // Captures system audio (excluding own PID), resamples to 16 kHz mono Float32 PCM,
@@ -14,10 +15,10 @@ final class LoopbackCapture {
     private var sampleRate: Double = 48000.0
     private var resamplePhase: Double = 0.0
     private let targetRate: Double = 16000.0
-    private let outHandle = FileHandle.standardOutput
-    private var running = false
+    private let writer = DispatchQueue(label: "voxa.loopback.pcm", qos: .userInitiated)
+    private let slots = DispatchSemaphore(value: 128)
 
-    func start(excludePID: pid_t) throws {
+    func start(excludePID: pid_t) {
         // Resolve own process object so our own audio cues never loop back into meeting notes.
         var excluded: [AudioObjectID] = []
         var pid = excludePID
@@ -85,6 +86,7 @@ final class LoopbackCapture {
             kAudioAggregateDeviceNameKey: "Voxa Loopback",
             kAudioAggregateDeviceUIDKey: aggUID,
             kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceTapListKey: [
                 [
                     kAudioSubTapUIDKey: tapUID,
@@ -115,8 +117,7 @@ final class LoopbackCapture {
         let queue = DispatchQueue(label: "voxa.loopback.io", qos: .userInteractive)
         err = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, queue) {
             [weak self] _, inInputData, _, _, _ in
-            guard let self = self, self.running else { return }
-            self.processBuffer(inInputData)
+            self?.processBuffer(inInputData)
         }
         guard err == noErr, let proc = ioProcID else {
             cleanup()
@@ -124,10 +125,8 @@ final class LoopbackCapture {
             exit(5)
         }
 
-        running = true
         err = AudioDeviceStart(aggregateID, proc)
         guard err == noErr else {
-            running = false
             cleanup()
             fputs("ERROR: AudioDeviceStart failed (\(err))\n", stderr)
             exit(6)
@@ -164,14 +163,35 @@ final class LoopbackCapture {
             pos += step
         }
         resamplePhase = pos - Double(frameCount)
-        if !out.isEmpty {
-            let data = out.withUnsafeBufferPointer { Data(buffer: $0) }
-            try? outHandle.write(contentsOf: data)
+        // Keep system IO off the audio queue. A partial write must resume at
+        // the next byte, never the next frame. Bound both backlog and stall.
+        guard !out.isEmpty else { return }
+        guard slots.wait(timeout: .now()) == .success else { _exit(7) }
+        writer.async { [out, slots] in
+            defer { slots.signal() }
+            out.withUnsafeBytes { data in
+                guard let bytes = data.baseAddress else { return }
+                var offset = 0
+                var retries = 0
+                while offset < data.count {
+                    let count = Darwin.write(STDOUT_FILENO, bytes.advanced(by: offset), data.count - offset)
+                    if count > 0 {
+                        offset += count
+                        retries = 0
+                    } else if count == -1 && errno == EINTR {
+                        continue
+                    } else if count == -1 && errno == EAGAIN && retries < 100 {
+                        retries += 1
+                        usleep(2_000)
+                    } else {
+                        _exit(7)
+                    }
+                }
+            }
         }
     }
 
     func cleanup() {
-        running = false
         if let proc = ioProcID, aggregateID != AudioObjectID(kAudioObjectUnknown) {
             AudioDeviceStop(aggregateID, proc)
             AudioDeviceDestroyIOProcID(aggregateID, proc)
@@ -194,9 +214,21 @@ guard #available(macOS 14.2, *) else {
 }
 
 let excludePID: pid_t = CommandLine.arguments.count > 1 ? (pid_t(CommandLine.arguments[1]) ?? getppid()) : getppid()
-let capture = LoopbackCapture()
+guard excludePID > 1, getppid() == excludePID else { exit(1) }
+let flags = fcntl(STDOUT_FILENO, F_GETFL)
+guard flags >= 0, fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) >= 0 else { exit(1) }
 
-let stop = {
+// Even if Electron crashes before sending SIGTERM or while a permission
+// prompt blocks the main queue, never leave a detached system audio tap.
+let parentWatch = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+parentWatch.schedule(deadline: .now(), repeating: .seconds(1))
+parentWatch.setEventHandler {
+    if getppid() != excludePID { _exit(1) }
+}
+parentWatch.resume()
+
+let capture = LoopbackCapture()
+let stop: () -> Void = {
     capture.cleanup()
     exit(0)
 }
@@ -209,11 +241,5 @@ let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
 intSrc.setEventHandler(handler: stop)
 intSrc.resume()
 
-do {
-    try capture.start(excludePID: excludePID)
-} catch {
-    fputs("ERROR: \(error.localizedDescription)\n", stderr)
-    exit(1)
-}
-
+capture.start(excludePID: excludePID)
 dispatchMain()

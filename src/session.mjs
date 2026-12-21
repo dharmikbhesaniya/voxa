@@ -63,12 +63,32 @@ export function initialData(saved = {}) {
   return data;
 }
 
+// Keep Undo AI edit for dictated text. A selection belongs to the source
+// application and must never become the history entry's raw transcript.
+export function historyEntry({ time, text, seconds, style, aiEdited, rawText }) {
+  const entry = { time, text, seconds, style };
+  if (aiEdited) {
+    entry.aiEdited = true;
+    if (style !== 'command') entry.rawText = rawText;
+  }
+  return entry;
+}
+
 export function prune(data, now = Date.now()) {
   const size = data.history.length;
   if (data.settings.history === 'off') data.history = [];
   if (data.settings.history === 'day')
     data.history = data.history.filter((row) => row.time > now - 86400000);
-  return size !== data.history.length;
+  let changed = size !== data.history.length;
+  // Repair older command entries on load, including when retention is set
+  // to 'keep'. Preserve the finished edit and the user's other entries.
+  for (const row of data.history) {
+    if (row?.style === 'command' && Object.hasOwn(row, 'rawText')) {
+      delete row.rawText;
+      changed = true;
+    }
+  }
+  return changed;
 }
 export function count(text) {
   return [...new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)].reduce(

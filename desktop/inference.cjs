@@ -196,13 +196,9 @@ if (parentPort)
     tail = tail.then(async () => {
       try {
         signal.throwIfAborted();
-        const rawChunks = samples ? splitSpeech(samples, whisperMode === true) : [];
-        const metaChunks =
-          samples && job.includeSegments ? splitSpeechWithMeta(samples, whisperMode === true) : null;
-        if (!samples || rawChunks.length) await prepare(model, allowDownload, signal, progress);
-        const text = samples
-          ? await decode(metaChunks || rawChunks, job, signal, progress)
-          : undefined;
+        const chunks = samples ? splitSpeechWithMeta(samples, whisperMode === true) : [];
+        if (!samples || chunks.length) await prepare(model, allowDownload, signal, progress);
+        const text = samples ? await decode(chunks, job, signal, progress) : undefined;
         parentPort.postMessage({ id, text });
       } catch (error) {
         const message =
@@ -218,7 +214,9 @@ if (parentPort)
   });
 
 function splitSpeechWithMeta(samples, whisperMode = false) {
-  const frame = 320; // 20 ms
+  const frameMs = 20;
+  const frame = frameMs * 16; // Samples per frame at 16 kHz.
+  const windowFrames = 30_000 / frameMs;
   const threshold = whisperMode ? 0.0007 ** 2 : 0.002 ** 2;
   const levels = [];
   for (let i = 0; i < samples.length; i += frame) {
@@ -234,8 +232,8 @@ function splitSpeechWithMeta(samples, whisperMode = false) {
     levels.push(Math.max(0, power / length - (total / length) ** 2));
   }
 
-  // Split on silences >= 1.8 s (90 frames) or near 22-28 s to keep Whisper bounded
-  // and preserve real inter-paragraph pauses as gapBeforeMs.
+  // Split on silences >= 1.8 s (90 frames), before adding context. This
+  // preserves the actual pause length even when the audio includes padding.
   const runs = [];
   let inRun = false;
   let runStart = 0;
@@ -265,15 +263,20 @@ function splitSpeechWithMeta(samples, whisperMode = false) {
   if (inRun && runActive >= 4) runs.push([runStart, runEnd + 1]);
 
   const segments = [];
-  let prevEndFrame = null;
-  for (const [rs, re] of runs) {
-    let cur = rs;
-    while (cur < re) {
-      let end = re;
-      if (end - cur > 1500) {
+  let previousEnd = null;
+  for (const [first, last] of runs) {
+    // Pad the whole run once, then partition the padded interval. Each
+    // internal cut belongs to the next window, never both. Include even
+    // the final partial frame in the 30-second decoder budget.
+    let start = Math.max(0, first - 12);
+    const stop = Math.min(levels.length, last + 12);
+    let gapBeforeMs = previousEnd === null ? 0 : (first - previousEnd) * frameMs;
+    while (start < stop) {
+      let end = stop;
+      if (stop - start > windowFrames) {
+        // Prefer a quiet boundary between 22 and 28 seconds.
         let best = Infinity;
-        end = cur + 1400;
-        for (let i = end; i >= cur + 1100; i--) {
+        for (let i = start + 1400; i >= start + 1100; i--) {
           const energy = levels[i - 2] + levels[i - 1] + levels[i] + levels[i + 1];
           if (energy < best) {
             best = energy;
@@ -281,73 +284,21 @@ function splitSpeechWithMeta(samples, whisperMode = false) {
           }
         }
       }
-      const sFrame = Math.max(0, cur - 12);
-      const eFrame = Math.min(levels.length, end + 13);
-      const gapBeforeMs = prevEndFrame === null ? 0 : Math.max(0, (cur - prevEndFrame) * 20);
-      segments.push({
-        audio: samples.subarray(sFrame * frame, eFrame * frame),
-        startMs: sFrame * 20,
-        endMs: eFrame * 20,
-        gapBeforeMs,
-      });
-      prevEndFrame = end;
-      cur = end;
+      const audio = samples.subarray(start * frame, end * frame);
+      const startMs = start * frameMs;
+      segments.push({ audio, startMs, endMs: startMs + audio.length / 16, gapBeforeMs });
+      gapBeforeMs = 0;
+      start = end;
     }
+    previousEnd = last;
   }
   return segments;
 }
 
-// A light energy gate for 16 kHz mono PCM. Measure variation, so DC offset or
-// a single click cannot turn an empty recording into a fabricated transcript.
-// Bound memory by slicing near a quiet spot before Whisper's 30-second limit.
+// A light energy gate is shared by timed and untimed callers. Keep the
+// audio-only interface for consumers that do not need timestamps.
 function splitSpeech(samples, whisperMode = false) {
-  const frame = 320; // 20 ms
-  const levels = [];
-  for (let i = 0; i < samples.length; i += frame) {
-    let total = 0,
-      power = 0;
-    const length = Math.min(frame, samples.length - i);
-    for (let j = i; j < i + length; j++) {
-      const value = samples[j];
-      if (!Number.isFinite(value) || Math.abs(value) > 1.01) throw new Error('Invalid audio samples.');
-      total += value;
-      power += value * value;
-    }
-    levels.push(Math.max(0, power / length - (total / length) ** 2));
-  }
-
-  const segments = [];
-  for (let start = 0; start < levels.length;) {
-    let end = levels.length;
-    if (end - start > 1500) {
-      let best = Infinity;
-      end = start + 1400;
-      for (let i = end; i >= start + 1100; i--) {
-        const energy = levels[i - 2] + levels[i - 1] + levels[i] + levels[i + 1];
-        if (energy < best) {
-          best = energy;
-          end = i;
-        }
-      }
-    }
-    const threshold = whisperMode ? 0.0007 ** 2 : 0.002 ** 2;
-    let first,
-      last,
-      active = 0;
-    for (let i = start; i < end; i++) {
-      if (levels[i] < threshold) continue;
-      first ??= i;
-      last = i;
-      active++;
-    }
-    if (active >= 4) {
-      segments.push(
-        samples.subarray(Math.max(start, first - 12) * frame, Math.min(end, last + 13) * frame),
-      );
-    }
-    start = end;
-  }
-  return segments;
+  return splitSpeechWithMeta(samples, whisperMode).map(({ audio }) => audio);
 }
 
 // Transformers.js 4.3 defaults to English when language is absent. Probe
@@ -396,6 +347,17 @@ function splitOverflow(chunk) {
   return [chunk.subarray(0, cut), chunk.subarray(cut)];
 }
 
+function splitOverflowSegment(entry) {
+  // The quietest cut may be almost a second from the midpoint. Derive
+  // both timestamps from the same sample boundary, including on retries.
+  const [left, right] = splitOverflow(entry.audio);
+  const boundary = entry.startMs + left.length / 16;
+  return [
+    { ...entry, audio: left, endMs: boundary },
+    { ...entry, audio: right, startMs: boundary, gapBeforeMs: 0 },
+  ];
+}
+
 async function decode(chunks, { language, prompt, translate, includeSegments }, signal, progress) {
   if (!chunks.length) return includeSegments ? { text: '', segments: [] } : '';
   const { tokenizer, processor, model } = recognizer;
@@ -411,7 +373,7 @@ async function decode(chunks, { language, prompt, translate, includeSegments }, 
   const segResults = [];
   for (let i = 0; i < chunks.length; i++) {
     const entry = chunks[i];
-    const chunk = entry instanceof Float32Array ? entry : entry.audio;
+    const chunk = entry.audio;
     signal.throwIfAborted();
     progress('Transcribing locally', Math.floor((i * 100) / chunks.length));
     const { input_features } = await processor(chunk);
@@ -460,17 +422,7 @@ async function decode(chunks, { language, prompt, translate, includeSegments }, 
     }
     if (!tokens) throw new Error('Repetitive speech result. Try a larger model or a shorter recording.');
     if (Number(tokens.at(-1)) !== config.eos_token_id) {
-      const parts = splitOverflow(chunk).map((audio, idx) =>
-        entry instanceof Float32Array
-          ? audio
-          : {
-              audio,
-              startMs: idx === 0 ? entry.startMs : entry.startMs + Math.round((entry.endMs - entry.startMs) / 2),
-              endMs: idx === 0 ? entry.startMs + Math.round((entry.endMs - entry.startMs) / 2) : entry.endMs,
-              gapBeforeMs: idx === 0 ? entry.gapBeforeMs : 0,
-            },
-      );
-      chunks.splice(i, 1, ...parts);
+      chunks.splice(i, 1, ...splitOverflowSegment(entry));
       i--;
       continue;
     }
@@ -484,9 +436,9 @@ async function decode(chunks, { language, prompt, translate, includeSegments }, 
       if (includeSegments) {
         segResults.push({
           text,
-          startMs: entry instanceof Float32Array ? 0 : entry.startMs,
-          endMs: entry instanceof Float32Array ? 0 : entry.endMs,
-          gapBeforeMs: entry instanceof Float32Array ? 0 : entry.gapBeforeMs,
+          startMs: entry.startMs,
+          endMs: entry.endMs,
+          gapBeforeMs: entry.gapBeforeMs,
         });
       }
     }
@@ -497,4 +449,12 @@ async function decode(chunks, { language, prompt, translate, includeSegments }, 
 }
 
 // Worker internals for deterministic cache/integrity and segmentation tests.
-module.exports = { splitSpeech, validFile, download, repeatingTail, splitOverflow };
+module.exports = {
+  splitSpeech,
+  splitSpeechWithMeta,
+  validFile,
+  download,
+  repeatingTail,
+  splitOverflow,
+  splitOverflowSegment,
+};

@@ -618,13 +618,13 @@ function emailLayout(text) {
       },
     )
     .replace(
-      /([.!?]|,?) +((?:best|kind|warm) regards|regards|sincerely|cheers|all the best|talk soon|take care|thank you|thanks)(?:,? +([\p{Lu}][\p{L}'-]+))?[.!]?$/iu,
-      (_, mark, close, sender) => {
+      /([.!?]|,?) +((?:best|kind|warm) regards|regards|sincerely|cheers|all the best|talk soon|take care|thank you|thanks)(?:(,? +)([\p{L}][\p{L}\p{M}'-]+))?([.!]?)$/iu,
+      (_, mark, close, space, sender, ending) => {
         const prefix = (mark === ',' ? '' : mark) + '\n\n' + capitalize(close);
-        if (sender && !/^(for|you|everyone|all|again|so)$/i.test(sender)) {
-          return prefix + ',\n' + capitalize(sender);
-        }
-        return prefix;
+        if (!sender) return prefix;
+        // Preserve a continuation like “thanks again” on the closing line.
+        if (/^(for|you|everyone|all|again|so)$/i.test(sender)) return prefix + space + sender + ending;
+        return prefix + ',\n' + capitalize(sender);
       },
     );
 }
@@ -634,44 +634,72 @@ const DISCOURSE_START =
 const INCOMPLETE_END = /\b(?:um|uh|erm|and|but|or|because|so|to|of|with|the|a|an|for|that|which)$/i;
 const wordCount = (s) => (s.trim() ? s.trim().split(/\s+/).length : 0);
 
-/**
- * Deterministic multi-signal paragraph formatting:
- * 1) Discourse/topic-shift cues at sentence starts (prior paragraph >= 15 words)
- * 2) Long-text readability splitting for prose styles (>= 5 sentences or >= 100 words)
- * 3) Optional pause-gap paragraph hints from Whisper VAD chunks (gapBeforeMs >= 2500, or >= 2000 after terminal mark)
- */
-export function smartParagraphs(text, { style = 'natural', autoParagraphs = true, segments = null } = {}) {
-  if (!autoParagraphs || !['natural', 'formal', 'email', 'prompt'].includes(style)) return text;
-  if (!text || text.length < 40) return text;
+const paragraphStyle = (style) => ['natural', 'formal', 'email', 'prompt'].includes(style);
 
-  // Apply silence-gap hints first if chunk timing metadata is provided.
-  let working = text;
-  if (Array.isArray(segments) && segments.length > 1) {
-    const built = [];
-    let currentWords = 0;
-    for (let i = 0; i < segments.length; i++) {
-      const segText = String(segments[i]?.text || '').trim();
-      if (!segText) continue;
-      if (built.length) {
-        const prev = built[built.length - 1];
-        const gap = Number(segments[i]?.gapBeforeMs || 0);
-        const endsSentence = /[.!?।。！？]["”’)]*$/u.test(prev);
-        const complete = !INCOMPLETE_END.test(prev.replace(/[.!?,;:]+$/, ''));
-        if (
-          complete &&
-          currentWords >= 8 &&
-          (gap >= 2500 || (endsSentence && gap >= 2000))
-        ) {
-          built.push('\n\n' + segText);
-          currentWords = wordCount(segText);
-          continue;
-        }
-      }
-      built.push((built.length ? ' ' : '') + segText);
-      currentWords += wordCount(segText);
-    }
-    if (built.length) working = built.join('');
+// Each pair of neighboring words identifies a possible break. Repeated
+// pairs are ambiguous after a correction shortens or expands the transcript.
+function uniqueBoundaries(text) {
+  const positions = new Map();
+  const words = text.split(' ');
+  let offset = 0;
+  for (let i = 1; i < words.length; i++) {
+    offset += words[i - 1].length;
+    const pair = (words[i - 1] + ' ' + words[i]).toLowerCase();
+    positions.set(pair, positions.has(pair) ? -1 : offset);
+    offset++;
   }
+  return positions;
+}
+
+// Only use the recognizer’s segments for timing. Corrections, dictionary
+// entries and commands may have changed the words.
+function pauseBreaks(text, segments, source = text) {
+  if (!Array.isArray(segments) || segments.length < 2 || text.length < 40) return text;
+  // A pause within a numbered or bulleted item must not split the item.
+  if (text.split('\n').some((line) => listPrefix.test(line))) return text;
+  const parts = Array.from(segments, (part) => (typeof part?.text === 'string' ? part.text.trim() : ''));
+  const original = source.trim();
+  if (parts.some((part) => !part) || parts.join(' ') !== original) return text;
+
+  let gaps = new Set();
+  let offset = 0;
+  let words = 0;
+  for (let i = 1; i < parts.length; i++) {
+    const prev = parts[i - 1];
+    offset += prev.length;
+    words += wordCount(prev);
+    const gap = segments[i].gapBeforeMs;
+    const terminal = /[.!?।。！？]["”’)]*$/u.test(prev);
+    if (
+      words >= 8 &&
+      Number.isFinite(gap) &&
+      !INCOMPLETE_END.test(prev.replace(/[.!?,;:]+$/, '')) &&
+      (gap >= 2500 || (terminal && gap >= 2000))
+    ) {
+      gaps.add(offset);
+      words = 0;
+    }
+    offset++;
+  }
+  if (!gaps.size) return text;
+
+  // Cleanup can shift offsets or replace a phrase spanning two chunks.
+  // Project only unambiguous breaks onto the cleaned and still masked text.
+  if (text !== original) {
+    const cleaned = uniqueBoundaries(text);
+    const mapped = new Set();
+    for (const [pair, index] of uniqueBoundaries(original)) {
+      const position = cleaned.get(pair);
+      if (gaps.has(index) && position > 0) mapped.add(position);
+    }
+    gaps = mapped;
+  }
+  return text.replace(/ /g, (_, index) => (gaps.has(index) ? '\n\n' : ' '));
+}
+
+export function smartParagraphs(text, { style = 'natural', autoParagraphs = true, segments = null } = {}) {
+  if (!autoParagraphs || !paragraphStyle(style) || !text || text.length < 40) return text;
+  const working = pauseBreaks(text, segments);
 
   // Split prose paragraphs on topic-shift cues and wall-of-text length bounds.
   const out = [];
@@ -689,12 +717,11 @@ export function smartParagraphs(text, { style = 'natural', autoParagraphs = true
     }
     let current = [];
     let curWords = 0;
-    for (let i = 0; i < sentences.length; i++) {
-      const s = sentences[i];
+    let remainingWords = wordCount(trimmed);
+    for (const s of sentences) {
       const sw = wordCount(s);
       const isShift = curWords >= 15 && DISCOURSE_START.test(s);
       const tooLong = current.length >= 4 || curWords >= 85;
-      const remainingWords = sentences.slice(i).reduce((n, x) => n + wordCount(x), 0);
       if (current.length && (isShift || (tooLong && curWords >= 45 && remainingWords >= 12))) {
         out.push(current.join(' '));
         current = [s];
@@ -703,6 +730,7 @@ export function smartParagraphs(text, { style = 'natural', autoParagraphs = true
         current.push(s);
         curWords += sw;
       }
+      remainingWords -= sw;
     }
     if (current.length) out.push(current.join(' '));
   }
@@ -830,6 +858,9 @@ export function formatText(input, options = {}) {
   }
   text = compact(text).trim();
   if (lists && english) text = text.split('\n').map(detectList).join('\n');
+  const paragraphs =
+    (options.autoParagraphs ?? Array.isArray(options.segments)) && paragraphStyle(style);
+  if (paragraphs) text = pauseBreaks(text, options.segments, source);
   if (punctuation) {
     text = text
       .split('\n')
@@ -842,13 +873,7 @@ export function formatText(input, options = {}) {
       /([.!?]) +(?=(?:requirements|constraints|context|output|examples):)/gi,
       '$1\n\n',
     );
-  if (options.autoParagraphs === true || Array.isArray(options.segments)) {
-    text = smartParagraphs(text, {
-      style,
-      autoParagraphs: options.autoParagraphs !== false,
-      segments: options.segments,
-    });
-  }
+  if (paragraphs) text = smartParagraphs(text, { style });
   if (options.targetRole === 'AXSearchField') {
     text = text.replace(/\n+/g, ' ').replace(/ {2,}/g, ' ').trim();
   }

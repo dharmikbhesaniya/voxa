@@ -1,5 +1,6 @@
 // Main process only. Query only the selected key and modifier flags.
-// No keyboard event tap, key history or pasteboard.
+// Clipboard operations are isolated to explicit paste transactions.
+const { randomUUID } = require('node:crypto');
 const FN = 1 << 23; // kCGEventFlagMaskSecondaryFn
 const OPTION = 1 << 19; // kCGEventFlagMaskAlternate
 const OTHER_MODIFIERS = 0x1e0000; // Shift, Control, Option, Command
@@ -209,7 +210,7 @@ function createMacAccess(koffi = require('koffi')) {
         NSPasteboard: getClass('NSPasteboard'),
         NSPasteboardItem: getClass('NSPasteboardItem'),
         NSMutableArray: getClass('NSMutableArray'),
-        NSData: getClass('NSData'),
+        stringForType: sel('stringForType:'),
         generalPasteboard: sel('generalPasteboard'),
         changeCount: sel('changeCount'),
         clearContents: sel('clearContents'),
@@ -226,20 +227,15 @@ function createMacAccess(koffi = require('koffi')) {
         array: sel('array'),
         addObject: sel('addObject:'),
         length: sel('length'),
-        bytes: sel('bytes'),
-        dataWithBytes: sel('dataWithBytes:length:'),
         msgPtr: objc.func('void *objc_msgSend(void *, void *)'),
         msgLong: objc.func('long objc_msgSend(void *, void *)'),
         msgPtrLong: objc.func('void *objc_msgSend(void *, void *, long)'),
         msgPtrPtr: objc.func('void *objc_msgSend(void *, void *, void *)'),
         msgBoolPtr: objc.func('uint8_t objc_msgSend(void *, void *, void *)'),
         msgBoolPtrPtr: objc.func('uint8_t objc_msgSend(void *, void *, void *, void *)'),
-        msgPtrBytesLen: objc.func('void *objc_msgSend(void *, void *, const uint8_t *, long)'),
         msgVoidPtr: objc.func('void objc_msgSend(void *, void *, void *)'),
         msgRelease: objc.func('void objc_msgSend(void *, void *)'),
         releaseSel: sel('release'),
-        strBytes: cf.func('void *CFDataGetBytePtr(void *)'),
-        strLen: cf.func('long CFDataGetLength(void *)'),
         strLenC: cf.func('long CFStringGetLength(void *)'),
         strToC: cf.func('uint8_t CFStringGetCString(void *, void *, long, uint32_t)'),
         strType: cf.func('unsigned long CFStringGetTypeID(void)')(),
@@ -249,109 +245,123 @@ function createMacAccess(koffi = require('koffi')) {
     }
     return pbApi;
   }
-  function savePasteboard() {
+  function pasteboardChangeCount() {
     const api = getPasteboardApi();
-    if (!api) return null;
-    const pb = api.msgPtr(api.NSPasteboard, api.generalPasteboard);
+    const pb = api && api.msgPtr(api.NSPasteboard, api.generalPasteboard);
     if (!pb) return null;
     const cc = Number(api.msgLong(pb, api.changeCount));
-    const itemsArr = api.msgPtr(pb, api.pasteboardItems);
-    const itemCount = itemsArr ? Number(api.msgLong(itemsArr, api.count)) : 0;
-    if (itemCount > 32) return { cc, skipped: true, items: [] };
-    let totalBytes = 0;
-    const items = [];
-    for (let i = 0; i < itemCount; i++) {
-      const item = api.msgPtrLong(itemsArr, api.objectAtIndex, i);
-      if (!item) continue;
-      const typesArr = api.msgPtr(item, api.types);
-      const tCount = typesArr ? Number(api.msgLong(typesArr, api.count)) : 0;
-      const entries = [];
-      for (let j = 0; j < tCount; j++) {
-        const utiRef = api.msgPtrLong(typesArr, api.objectAtIndex, j);
-        if (!utiRef || type(utiRef) !== api.strType) continue;
-        const tLen = Number(api.strLenC(utiRef)) * 4 + 1;
-        const buf = Buffer.alloc(Math.max(128, Math.min(tLen, 2048)));
-        if (!api.strToC(utiRef, buf, buf.length, 0x08000100)) continue;
-        const uti = buf.toString('utf8').replace(/\0.*$/, '');
-        if (!uti || uti.startsWith('org.nspasteboard.')) continue;
-        const dataRef = api.msgPtrPtr(item, api.dataForType, utiRef);
-        if (!dataRef) continue;
-        const len = Number(api.msgLong(dataRef, api.length));
-        if (len < 0 || totalBytes + len > MAX_PASTEBOARD_BYTES) {
-          return { cc, skipped: true, items: [] };
-        }
-        const raw = Buffer.alloc(len);
-        if (len > 0) {
-          const ptr = api.strBytes(dataRef);
-          if (!ptr) continue;
-          koffi.decode(ptr, 'uint8_t', len).forEach((b, idx) => (raw[idx] = b));
-        }
-        totalBytes += len;
-        entries.push({ uti, data: raw });
-      }
-      if (entries.length) items.push(entries);
-    }
-    return { cc, skipped: false, items };
+    return Number.isSafeInteger(cc) && cc >= 0 ? cc : null;
   }
-  function writeTransientText(text) {
+
+  // Retain a prepared native array until restoration. Do not decode clipboard
+  // data into JS strings or silently drop metadata such as ConcealedType.
+  function savePasteboard() {
     const api = getPasteboardApi();
-    if (!api || typeof text !== 'string') return null;
+    const cc = pasteboardChangeCount();
+    if (cc === null) return null;
+    const pb = api.msgPtr(api.NSPasteboard, api.generalPasteboard);
+    const source = api.msgPtr(pb, api.pasteboardItems);
+    if (!source) return null;
+    const count = Number(api.msgLong(source, api.count));
+    if (!Number.isSafeInteger(count) || count < 0 || count > 32) return null;
+
+    const items = api.msgPtr(api.msgPtr(api.NSMutableArray, api.alloc), api.init);
+    if (!items) return null;
+    let bytes = 0;
+    let complete = false;
+    try {
+      for (let i = 0; i < count; i++) {
+        const original = api.msgPtrLong(source, api.objectAtIndex, i);
+        const types = original && api.msgPtr(original, api.types);
+        if (!types) return null;
+        const n = Number(api.msgLong(types, api.count));
+        if (!Number.isSafeInteger(n) || n < 1 || n > 256) return null;
+        const item = api.msgPtr(api.msgPtr(api.NSPasteboardItem, api.alloc), api.init);
+        if (!item) return null;
+        try {
+          for (let j = 0; j < n; j++) {
+            const uti = api.msgPtrLong(types, api.objectAtIndex, j);
+            if (!uti || type(uti) !== api.strType) return null;
+            const data = api.msgPtrPtr(original, api.dataForType, uti);
+            if (!data) return null;
+            const len = Number(api.msgLong(data, api.length));
+            if (!Number.isSafeInteger(len) || len < 0 || len > MAX_PASTEBOARD_BYTES - bytes) return null;
+            bytes += len;
+            if (!api.msgBoolPtrPtr(item, api.setDataForType, data, uti)) return null;
+          }
+          api.msgVoidPtr(items, api.addObject, item);
+        } finally {
+          api.msgRelease(item, api.releaseSel);
+        }
+      }
+      if (pasteboardChangeCount() !== cc) return null;
+      complete = true;
+      return {
+        cc,
+        items,
+        count,
+        dispose() {
+          if (this.items) api.msgRelease(this.items, api.releaseSel);
+          this.items = null;
+        },
+      };
+    } finally {
+      if (!complete) api.msgRelease(items, api.releaseSel);
+    }
+  }
+
+  function writeTransientText(text, previous, snapshot) {
+    const api = getPasteboardApi();
+    if (!api || typeof text !== 'string' || !Number.isSafeInteger(previous) || previous < 0) return null;
     const pb = api.msgPtr(api.NSPasteboard, api.generalPasteboard);
     if (!pb) return null;
-    api.msgLong(pb, api.clearContents);
     const item = api.msgPtr(api.msgPtr(api.NSPasteboardItem, api.alloc), api.init);
-    const arr = api.msgPtr(api.NSMutableArray, api.array);
-    const valueRef = makeString(null, text, text.length);
-    const markerRef = makeString(null, '', 0);
-    if (!item || !arr || !valueRef || !markerRef) {
+    if (!item) return null;
+    let valueRef, markerRef, tokenRef, cleared;
+    try {
+      const arr = api.msgPtr(api.NSMutableArray, api.array);
+      valueRef = makeString(null, text, text.length);
+      markerRef = makeString(null, '', 0);
+      const token = randomUUID();
+      tokenRef = makeString(null, token, token.length);
+      if (!arr || !valueRef || !markerRef || !tokenRef) return null;
+      if (!api.msgBoolPtrPtr(item, api.setStringForType, valueRef, name('public.utf8-plain-text')))
+        return null;
+      for (const marker of TRANSIENT_TYPES) {
+        if (!api.msgBoolPtrPtr(item, api.setStringForType, markerRef, name(marker))) return null;
+      }
+      const ownerType = name('io.github.dharmikbhesaniya.voxalocal.paste');
+      if (!api.msgBoolPtrPtr(item, api.setStringForType, tokenRef, ownerType)) return null;
+      api.msgVoidPtr(arr, api.addObject, item);
+
+      // Build every type first. Refuse to clear a newer copy or one whose
+      // original data could not be prepared for restoration.
+      if (pasteboardChangeCount() !== previous) return null;
+      cleared = Number(api.msgLong(pb, api.clearContents));
+      if (pasteboardChangeCount() !== cleared || !api.msgBoolPtr(pb, api.writeObjects, arr)) return null;
+      const cc = pasteboardChangeCount();
+      const actual = api.msgPtrPtr(pb, api.stringForType, ownerType);
+      if (cc === null || !actual || !equal(actual, tokenRef) || pasteboardChangeCount() !== cc)
+        return null;
+      cleared = undefined;
+      return cc;
+    } finally {
       if (valueRef) drop(valueRef);
       if (markerRef) drop(markerRef);
-      if (item) api.msgRelease(item, api.releaseSel);
-      return null;
-    }
-    try {
-      api.msgBoolPtrPtr(item, api.setStringForType, valueRef, name('public.utf8-plain-text'));
-      for (const marker of TRANSIENT_TYPES) {
-        api.msgBoolPtrPtr(item, api.setStringForType, markerRef, name(marker));
-      }
-      api.msgVoidPtr(arr, api.addObject, item);
-      const ok = !!api.msgBoolPtr(pb, api.writeObjects, arr);
-      if (!ok) return null;
-      return Number(api.msgLong(pb, api.changeCount));
-    } finally {
-      drop(valueRef);
-      drop(markerRef);
+      if (tokenRef) drop(tokenRef);
       api.msgRelease(item, api.releaseSel);
+      if (snapshot && cleared !== undefined) restorePasteboard(snapshot, cleared);
     }
   }
-  function restorePasteboard(snapshot, expectedChangeCount) {
+
+  function restorePasteboard(snapshot, owner) {
     const api = getPasteboardApi();
-    if (!api || !snapshot || snapshot.skipped) return false;
+    if (!api || !snapshot?.items || !Number.isSafeInteger(owner) || owner < 0) return false;
     const pb = api.msgPtr(api.NSPasteboard, api.generalPasteboard);
-    if (!pb) return false;
-    const currentCount = Number(api.msgLong(pb, api.changeCount));
-    // Never overwrite something the user copied while we were pasting.
-    if (expectedChangeCount !== null && currentCount !== expectedChangeCount) return false;
-    api.msgLong(pb, api.clearContents);
-    if (!snapshot.items.length) return true;
-    const arr = api.msgPtr(api.NSMutableArray, api.array);
-    const created = [];
-    try {
-      for (const entries of snapshot.items) {
-        const item = api.msgPtr(api.msgPtr(api.NSPasteboardItem, api.alloc), api.init);
-        if (!item) continue;
-        created.push(item);
-        for (const { uti, data } of entries) {
-          const nsData = api.msgPtrBytesLen(api.NSData, api.dataWithBytes, data, data.length);
-          if (nsData) api.msgBoolPtrPtr(item, api.setDataForType, nsData, name(uti));
-          data.fill(0);
-        }
-        api.msgVoidPtr(arr, api.addObject, item);
-      }
-      return !!api.msgBoolPtr(pb, api.writeObjects, arr);
-    } finally {
-      for (const item of created) api.msgRelease(item, api.releaseSel);
-    }
+    if (!pb || pasteboardChangeCount() !== owner) return false;
+    const cleared = Number(api.msgLong(pb, api.clearContents));
+    if (pasteboardChangeCount() !== cleared) return false;
+    return snapshot.count === 0 || !!api.msgBoolPtr(pb, api.writeObjects, snapshot.items);
   }
   function getAppContextApi() {
     if (objcApi) return objcApi;
@@ -742,34 +752,60 @@ function createMacAccess(koffi = require('koffi')) {
     }
   }
 
-  function canPasteTarget(target) {
-    if (!targets.has(target) || !system || !trusted() || secure() || !canPost()) return false;
+  function canPasteTarget(target, afterInsertion = false) {
+    if (!targets.has(target) || target.uncertainWrite || !system || !trusted() || secure() || !canPost())
+      return false;
     const fpid = frontmostPid();
     if (fpid && fpid !== target.pid) {
       logInsert('frontmost pid changed:', target.pid, '->', fpid);
       return false;
     }
+    // A successful insertion can move the caret, but it must never redirect
+    // Return to a different field, even within the same app.
+    if (!target.pasteOnly) {
+      return !!inspect(
+        ({ element, pid, app, range }) =>
+          pid === target.pid &&
+          app === target.app &&
+          equal(element, target.element) &&
+          (afterInsertion || (target.range ? range && target.range.equals(range) : !range)),
+      );
+    }
     const refs = [];
     try {
       const element = focusedElement(refs, !!target.axFallback);
-      if (!element || type(element) !== elementType) return !!target.axFallback && !secure();
+      if (!element || type(element) !== elementType) return false;
       const pid = [0];
       if (getPid(element, pid) || pid[0] !== target.pid) return false;
+      if (!target.axFallback && !equal(element, target.element)) return false;
+      const role = [null];
+      if (copy(element, name('AXRole'), role) || !role[0]) return false;
+      refs.push(role[0]);
+      if (!PASTE_ROLES.some((id) => equal(role[0], name(id)))) return false;
       const out = [null];
       const err = copy(element, name('AXSubrole'), out);
-      if (!err && out[0]) {
+      if (!err) {
+        if (!out[0]) return false;
         refs.push(out[0]);
         if (equal(out[0], name('AXSecureTextField'))) return false;
+      } else if (!NO_ATTRIBUTE.has(err)) return false;
+      // Chromium can take a moment to expose an editor. Once available,
+      // pin it for the subsequent dispatch check instead of just the PID.
+      if (target.axFallback) {
+        retain(element);
+        drop(target.element);
+        target.element = element;
+        target.axFallback = false;
       }
       return !secure();
     } catch {
-      return !!target.axFallback && !secure();
+      return false;
     } finally {
       for (const ref of refs) drop(ref);
     }
   }
 
-  async function postPaste(target) {
+  async function postPaste(target, current = () => true) {
     const emit = getPostGlobal();
     if (!emit || !canPasteTarget(target)) return false;
     const makeSrc = getSourceCreate();
@@ -781,6 +817,7 @@ function createMacAccess(koffi = require('koffi')) {
       if (!down || !up) return false;
       clearFlags(down, CMD_FLAG);
       clearFlags(up, CMD_FLAG);
+      if (!current()) return false;
       emit(1, down); // kCGAnnotatedSessionEventTap
       await new Promise((r) => setTimeout(r, 18));
       emit(1, up);
@@ -792,9 +829,9 @@ function createMacAccess(koffi = require('koffi')) {
     }
   }
 
-  async function postEnter(target) {
+  async function postEnter(target, current = () => true) {
     const emit = getPostGlobal();
-    if (!emit || !canPasteTarget(target)) return false;
+    if (!emit || !canPasteTarget(target, true)) return false;
     const makeSrc = getSourceCreate();
     const src = makeSrc ? makeSrc(0) : null;
     let down, up;
@@ -804,6 +841,7 @@ function createMacAccess(koffi = require('koffi')) {
       if (!down || !up) return false;
       clearFlags(down, 0);
       clearFlags(up, 0);
+      if (!current()) return false;
       emit(1, down); // kCGAnnotatedSessionEventTap
       await new Promise((r) => setTimeout(r, 18));
       emit(1, up);
@@ -860,7 +898,9 @@ function createMacAccess(koffi = require('koffi')) {
       if (!value) return false;
       try {
         // A timeout is ambiguous. Retrying via key events could insert twice.
-        return set(element, name('AXSelectedText'), value) === 0;
+        const result = set(element, name('AXSelectedText'), value);
+        if (result === -25204) target.uncertainWrite = true; // kAXErrorCannotComplete
+        return result === 0;
       } finally {
         drop(value);
       }
@@ -894,6 +934,7 @@ function createMacAccess(koffi = require('koffi')) {
     canPasteTarget,
     postPaste,
     postEnter,
+    pasteboardChangeCount,
     savePasteboard,
     writeTransientText,
     restorePasteboard,

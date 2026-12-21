@@ -1,7 +1,13 @@
 'use strict';
 const { contextBridge, ipcRenderer: ipc } = require('electron');
 const listen = (topic) => (fn) => {
-  ipc.on(topic, (_e, value) => fn(value));
+  const listener = (_e, value) => fn(value);
+  ipc.on(topic, listener);
+  return () => {
+    // EventEmitter.removeListener returns the emitter. Never proxy ipcRenderer
+    // back into the page as the result of calling the cleanup function.
+    ipc.removeListener(topic, listener);
+  };
 };
 if (location.pathname === '/badge.html') {
   contextBridge.exposeInMainWorld('listenBadge', listen('badge'));

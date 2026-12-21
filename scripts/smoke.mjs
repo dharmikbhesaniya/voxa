@@ -29,6 +29,7 @@ try {
     '--user-data-dir=' + profile,
     '--use-fake-device-for-media-stream',
     '--use-fake-ui-for-media-stream',
+    '--use-mock-keychain',
   ];
   if (wav) flags.push('--use-file-for-fake-audio-capture=' + resolve(wav));
   app = await electron.launch({
@@ -72,6 +73,17 @@ try {
   await id('note').click();
   await nav('notes');
   await page.locator('.lib-entry').waitFor();
+  await nav('meetings');
+  const startMeeting = page.getByRole('button', { name: 'Start meeting notes' });
+  await startMeeting.waitFor();
+  if (cache) {
+    await id('meeting-mode').selectOption('in-person', { force: true });
+    await startMeeting.click();
+    await page.getByRole('button', { name: 'Stop & summarize' }).waitFor({ timeout: 10000 });
+    await page.keyboard.press('Escape');
+    await startMeeting.waitFor({ timeout: 3000 });
+    console.log('Mic-only meeting start and cancellation OK');
+  }
   await nav('dictionary');
   await page.getByRole('button', { name: 'Add term' }).click();
   await page.getByLabel('Heard as').fill('gee hub');

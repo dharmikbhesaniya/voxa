@@ -1,6 +1,10 @@
 import { record } from './audio.mjs';
 import { speechOptions } from './session.mjs';
 
+// Keep drafts available across view changes without letting an unrelated
+// settings save persist a failed meeting write or evict the oldest meeting.
+const draftsByData = new WeakMap();
+
 function el(tag, className = '', text = '') {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -26,6 +30,9 @@ export function renderMeetings(container, api) {
   const root = el('section', 'voxa-library voxa-meetings');
   container.replaceChildren(root);
 
+  const drafts = draftsByData.get(data) ?? new Set();
+  draftsByData.set(data, drafts);
+  let disposed = false;
   let active = null;
   let detectTimer = null;
   let tickTimer = null;
@@ -87,6 +94,7 @@ export function renderMeetings(container, api) {
 
   const noteEl = el('p', 'meet-note', '');
   noteEl.hidden = true;
+  noteEl.setAttribute('role', 'status');
 
   header.append(statusRow, controls, meters, noteEl);
 
@@ -103,15 +111,17 @@ export function renderMeetings(container, api) {
   }
 
   async function pollDetect() {
-    if (!root.isConnected || active) return;
+    if (disposed || !root.isConnected || active) return;
     try {
       const res = await bridge.detectMeeting();
+      if (disposed || active) return;
       loopbackAvailable = !!res?.loopbackAvailable;
       detected = res?.meeting || null;
       if (!loopbackAvailable && captureMode === 'call') {
         captureMode = 'in-person';
         modeSelect.value = 'in-person';
-        showNote('System audio loopback is unavailable on this platform — using microphone-only mode.');
+        if (noteEl.hidden)
+          showNote('System audio is unavailable on this device. Using the microphone only.');
       }
       if (detected) {
         detectedPill.textContent = detected.name + ' detected';
@@ -121,208 +131,304 @@ export function renderMeetings(container, api) {
       }
       syncMeters();
     } catch {
-      detectedPill.hidden = true;
+      if (!disposed && !active) detectedPill.hidden = true;
     }
   }
 
-  const onOtherLevel = (level) => {
-    if (!active || active.mode !== 'call') return;
+  function current(session) {
+    return !disposed && active === session && !session.controller.signal.aborted;
+  }
+
+  function setPhase(session, value) {
+    session.phase = value;
+    api.onMeetingState?.(value, () => cancelMeeting(session), session.id);
+  }
+
+  const unsubscribe = bridge.onMeetingLevel(({ id, level, error }) => {
+    const session = active;
+    if (!session || session.id !== id || session.mode !== 'call' || session.phase === 'processing')
+      return;
+    if (error) {
+      session.systemError = 'System audio was interrupted. Some speech may be missing.';
+      showNote(session.systemError);
+      return;
+    }
     const pct = Math.min(100, Math.round((level || 0) * 100));
     othersFill.style.width = pct + '%';
-    if (pct > 3) active.sawOthers = true;
-  };
-  bridge.onMeetingLevel(onOtherLevel);
+    if (pct > 3) session.sawOthers = true;
+  });
 
   async function startMeeting() {
-    if (active) return;
+    if (disposed || active || !root.isConnected) return;
     if (!ready()) {
       go('home');
       toast('Download a Whisper speech model first.');
       return;
     }
-    if (!(await bridge.mic())) {
-      toast('Allow Microphone access in System Settings.');
-      return;
-    }
+
+    // Take ownership before the permission prompt. Every asynchronous
+    // continuation must still belong to this exact session.
     const useLoopback = captureMode === 'call' && loopbackAvailable;
-    const controller = new AbortController();
     const session = {
-      controller,
+      id: crypto.randomUUID(),
+      controller: new AbortController(),
       mode: useLoopback ? 'call' : 'in-person',
       source: detected?.name || (useLoopback ? 'Call' : 'In-person'),
-      startedAt: Date.now(),
-      sawOthers: false,
+      loopback: false,
       recorder: null,
     };
     active = session;
-    actionBtn.disabled = true;
-    modeSelect.disabled = true;
+    actionBtn.disabled = modeSelect.disabled = true;
     cancelBtn.hidden = false;
-    timerEl.hidden = false;
-    timerEl.textContent = '00:00';
-    meters.hidden = false;
-    youFill.style.width = '0%';
-    othersFill.style.width = '0%';
-    syncMeters();
-    showNote(
-      useLoopback
-        ? 'Listening to your mic and system audio locally. Headphones prevent echo.'
-        : 'Listening to your microphone locally.',
-    );
+    actionBtn.textContent = 'Starting…';
+    showNote('Waiting for microphone access…');
+    setPhase(session, 'starting');
 
     try {
-      session.recorder = await record({
+      const allowed = await bridge.mic();
+      if (!current(session)) return;
+      if (!allowed) throw new Error('Allow Microphone access in System Settings.');
+      const recorder = await record({
         deviceId: data.settings.deviceId,
         maxSeconds: 20 * 60,
         whisperMode: data.settings.whisperMode === true,
-        signal: controller.signal,
+        signal: session.controller.signal,
         onLevel: (lvl) => {
-          youFill.style.width = Math.min(100, Math.round(lvl * 100)) + '%';
+          if (current(session)) youFill.style.width = Math.min(100, Math.round(lvl * 100)) + '%';
         },
-        onLimit: () => stopMeeting(),
+        onLimit: () => stopMeeting(session),
         onError: (err) => {
-          toast(err.message);
-          cancelMeeting();
+          if (!current(session)) return;
+          if (session.phase === 'recording') stopMeeting(session);
+          else cancelMeeting(session, err.message);
         },
       });
+      if (!current(session)) {
+        recorder.cancel();
+        return;
+      }
+      session.recorder = recorder;
+      session.startedAt = Date.now();
+      timerEl.hidden = meters.hidden = false;
+      timerEl.textContent = '00:00';
+      syncMeters();
+      showNote(
+        useLoopback ? 'Microphone on. Starting system audio…' : 'Listening to your microphone locally.',
+      );
       if (useLoopback) {
-        const lb = await bridge.startMeetingLoopback();
-        if (!lb?.started) {
-          session.mode = 'in-person';
-          showNote('System audio unavailable (' + (lb?.error || 'permission denied') + '). Continuing mic-only.');
+        session.loopback = true;
+        const lb = await bridge.startMeetingLoopback(session.id);
+        if (!current(session)) {
+          // The scoped stop may have arrived before the helper acknowledged startup.
+          if (lb?.started) discardSystem(session.id);
+          return;
         }
+        if (lb?.stopped === false && !lb?.started) {
+          toast(stopWarning);
+          return cancelMeeting(session, stopWarning);
+        }
+        if (!lb?.started) {
+          session.loopback = false;
+          session.mode = 'in-person';
+          session.systemError = 'System audio unavailable. Recording microphone only.';
+          othersBar.hidden = true;
+        }
+        showNote(
+          session.systemError ||
+            'Listening to your mic and system audio locally. Headphones prevent echo.',
+        );
       }
       actionBtn.textContent = 'Stop & summarize';
       actionBtn.disabled = false;
+      setPhase(session, 'recording');
       tickTimer = setInterval(() => {
-        if (!active) return;
-        const sec = (Date.now() - active.startedAt) / 1000;
+        if (!current(session)) return;
+        const sec = (Date.now() - session.startedAt) / 1000;
         timerEl.textContent = fmtTime(sec);
-        if (active.mode === 'call' && sec >= 12 && !active.sawOthers) {
+        if (session.mode === 'call' && sec >= 12 && !session.sawOthers && !session.systemError) {
           showNote(
             'No system audio detected yet. If others are speaking, enable System Audio Recording for Voxa Local / Electron in System Settings → Privacy & Security.',
           );
         }
       }, 500);
     } catch (err) {
-      toast(err.message);
-      cancelMeeting();
+      if (current(session)) cancelMeeting(session, err.message || 'Could not start recording.');
     }
   }
 
-  function resetControls() {
+  function resetControls(session, message) {
+    if (active !== session) return;
     clearInterval(tickTimer);
     tickTimer = null;
     active = null;
     actionBtn.textContent = 'Start meeting notes';
-    actionBtn.disabled = false;
-    modeSelect.disabled = false;
-    cancelBtn.hidden = true;
-    timerEl.hidden = true;
-    meters.hidden = true;
-    youFill.style.width = '0%';
-    othersFill.style.width = '0%';
+    actionBtn.disabled = modeSelect.disabled = false;
+    cancelBtn.hidden = timerEl.hidden = meters.hidden = true;
+    youFill.style.width = othersFill.style.width = '0%';
+    showNote(message);
+    setPhase(session, 'idle');
   }
 
-  async function cancelMeeting() {
-    if (!active) return;
-    const s = active;
-    s.controller.abort();
-    s.recorder?.cancel();
-    if (s.mode === 'call') {
-      const lb = await bridge.stopMeetingLoopback().catch(() => null);
-      lb?.samples?.fill?.(0);
+  const stopWarning = 'Could not confirm system audio stopped. Quit Voxa before continuing.';
+  async function discardSystem(id) {
+    try {
+      const result = await bridge.stopMeetingLoopback(id);
+      result?.samples?.fill(0);
+      if (result?.stopped === false) toast(stopWarning);
+    } catch {
+      toast(stopWarning);
     }
-    resetControls();
-    showNote('');
   }
 
-  async function stopMeeting() {
-    if (!active) return;
-    const s = active;
+  function cancelMeeting(session, message = '') {
+    if (!session || active !== session) return;
+    if (session.loopback) discardSystem(session.id);
+    session.controller.abort();
+    session.recorder?.cancel();
+    if (session.phase === 'processing') bridge.abort().catch(() => {});
+    resetControls(session, message);
+  }
+
+  async function persistMeeting(meeting) {
+    const before = data.meetings;
+    const next = [meeting, ...before].slice(0, 100);
+    data.meetings = next;
+    let saved = false;
+    try {
+      saved = await save();
+    } catch (err) {
+      toast(err.message);
+    }
+    if (saved) drafts.delete(meeting);
+    else {
+      if (data.meetings === next) data.meetings = before;
+      drafts.add(meeting);
+    }
+    return saved;
+  }
+
+  const unsaved = 'Not saved. Retry saving or export these notes before quitting Voxa.';
+  const savedNotice = () =>
+    api.system?.secure === false ? 'Available only until you quit Voxa.' : 'Saved locally.';
+
+  async function stopMeeting(session) {
+    if (!current(session) || session.phase === 'processing') return;
+    if (session.phase !== 'recording') return cancelMeeting(session, 'Recording stopped during setup.');
     clearInterval(tickTimer);
     tickTimer = null;
     actionBtn.disabled = true;
-    cancelBtn.hidden = true;
     actionBtn.textContent = 'Transcribing…';
-    showNote('Transcribing call locally on device. This may take a moment.');
+    showNote('Transcribing locally on this device.');
+    setPhase(session, 'processing');
+    const durationSec = Math.max(1, (Date.now() - session.startedAt) / 1000);
+    const warnings = new Set();
+    if (session.systemError) warnings.add(session.systemError);
 
-    let youSamples = new Float32Array(0);
-    let othersSamples = new Float32Array(0);
+    // Stop independently. A silent mic rejects during drain and must never
+    // leave the system helper recording or discard the remote participant.
+    const stopSystem = async () => {
+      if (!session.loopback) return;
+      session.loopback = false;
+      const result = await bridge.stopMeetingLoopback(session.id);
+      if (result?.stopped === false) {
+        toast(stopWarning);
+        warnings.add(stopWarning);
+      } else if (result?.error)
+        warnings.add('System audio was interrupted. Some speech may be missing.');
+      return result?.samples;
+    };
+    const stopMic = async () => session.recorder.stop();
+    const [mic, system] = await Promise.allSettled([stopMic(), stopSystem()]);
+    const you = mic.value;
+    const others = system.value;
     try {
-      youSamples = await s.recorder.stop();
-      if (s.mode === 'call') {
-        const lb = await bridge.stopMeetingLoopback();
-        if (lb?.samples) othersSamples = lb.samples;
+      if (!current(session)) return;
+      if (mic.status === 'rejected') {
+        const error = mic.reason?.message;
+        warnings.add(
+          error?.startsWith('No sound detected')
+            ? 'No sound was detected from the microphone.'
+            : 'Microphone audio unavailable. ' + (error || ''),
+        );
       }
-      const durationSec = Math.max(1, (Date.now() - s.startedAt) / 1000);
-      const opts = {
-        ...speechOptions(data, '', false, 'meeting'),
-        includeSegments: true,
-      };
-      let youSegs = [];
-      let othersSegs = [];
-      if (youSamples.length > 0) {
+      if (system.status === 'rejected') {
+        warnings.add(stopWarning);
+        toast(stopWarning);
+      }
+      const opts = { ...speechOptions(data, '', false, 'meeting'), includeSegments: true };
+      async function transcribe(samples, source) {
+        if (!samples?.length || !current(session)) return [];
         try {
-          const r = await bridge.transcribe(youSamples, opts);
-          youSegs = Array.isArray(r?.segments) ? r.segments : [];
+          const result = await bridge.transcribe(samples, opts);
+          if (!Array.isArray(result?.segments)) throw new Error();
+          return result.segments;
         } catch {
-          youSegs = [];
+          warnings.add('Could not transcribe ' + source + '.');
+          return [];
         }
       }
-      if (othersSamples.length > 0) {
-        actionBtn.textContent = 'Transcribing others…';
-        try {
-          const r = await bridge.transcribe(othersSamples, opts);
-          othersSegs = Array.isArray(r?.segments) ? r.segments : [];
-        } catch {
-          othersSegs = [];
-        }
+      // The local speech worker accepts one request at a time.
+      const local = await transcribe(you, 'microphone audio');
+      const remote = await transcribe(others, 'system audio');
+      if (!current(session)) return;
+      const segments = await bridge.mergeMeetingSegments(local, remote);
+      if (!current(session)) return;
+      if (!segments.length) {
+        resetControls(
+          session,
+          [...warnings].join(' ') || 'No speech was detected during this recording.',
+        );
+        return;
       }
-      const segments = await bridge.mergeMeetingSegments(youSegs, othersSegs);
       actionBtn.textContent = 'Summarizing…';
-      const summary = await bridge.summarizeMeeting({
-        model: data.settings.writer || '',
-        segments,
-        durationSeconds: durationSec,
-      });
+      let summary = null;
+      try {
+        summary = await bridge.summarizeMeeting({
+          model: data.settings.writer || '',
+          segments,
+          durationSeconds: durationSec,
+        });
+      } catch {
+        warnings.add('Summary unavailable. You can regenerate it from the transcript.');
+      }
+      if (!current(session)) return;
       const now = Date.now();
       const stamp = new Date(now).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
       const meeting = {
         id: 'm-' + now,
         time: now,
         seconds: durationSec,
-        source: s.source,
-        mode: s.mode === 'call' ? 'Mic + System audio' : 'Mic only',
-        title: `${s.source} · ${stamp}`,
+        source: session.source,
+        mode: session.mode === 'call' ? 'Mic + System audio' : 'Mic only',
+        title: `${session.source} · ${stamp}`,
         segments,
         summary,
+        warning: [...warnings].join(' '),
       };
-      data.meetings = [meeting, ...(data.meetings || [])].slice(0, 100);
-      await save();
-      resetControls();
-      showNote(
-        summary.mode === 'local'
-          ? 'Saved locally using built-in summary rules. Select an Ollama model in Settings for AI summaries.'
-          : 'Saved locally with ' + summary.mode + ' structured summary.',
+      cancelBtn.hidden = true;
+      const saved = await persistMeeting(meeting);
+      if (!current(session)) return;
+      resetControls(
+        session,
+        [meeting.warning, saved ? savedNotice() : unsaved].filter(Boolean).join(' '),
       );
       renderList();
     } catch (err) {
-      toast(err.message || 'Meeting transcription failed.');
-      resetControls();
-      showNote('');
+      if (current(session)) resetControls(session, err.message || 'Meeting transcription failed.');
     } finally {
-      youSamples.fill(0);
-      othersSamples.fill(0);
+      you?.fill(0);
+      others?.fill(0);
     }
   }
 
-  actionBtn.onclick = () => (active ? stopMeeting() : startMeeting());
-  cancelBtn.onclick = cancelMeeting;
+  actionBtn.onclick = () => {
+    if (!actionBtn.disabled) return active ? stopMeeting(active) : startMeeting();
+  };
+  cancelBtn.onclick = () => cancelMeeting(active);
 
   function renderList() {
     listWrap.replaceChildren();
-    const rows = data.meetings || [];
+    const rows = [...drafts, ...data.meetings];
     if (!rows.length) {
       const empty = el('div', 'card lib-empty');
       empty.append(
@@ -350,7 +456,7 @@ export function renderMeetings(container, api) {
       titleInput.onchange = async () => {
         const prev = meeting.title;
         meeting.title = titleInput.value.trim() || 'Meeting Notes';
-        if (!(await save())) {
+        if (!drafts.has(meeting) && !(await save())) {
           meeting.title = prev;
           titleInput.value = prev;
         }
@@ -406,8 +512,10 @@ export function renderMeetings(container, api) {
           'Save to Notes',
           async () => {
             const md = await bridge.meetingMarkdown(meeting);
-            data.notes.unshift({ time: Date.now(), text: md });
+            const note = { time: Date.now(), text: md };
+            data.notes.unshift(note);
             if (await save()) toast('Saved to Notes');
+            else data.notes = data.notes.filter((item) => item !== note);
           },
           'notebook-pen',
           'icon-btn',
@@ -424,12 +532,16 @@ export function renderMeetings(container, api) {
         mkBtn(
           'Regenerate summary',
           async () => {
+            const prior = meeting.summary;
             meeting.summary = await bridge.summarizeMeeting({
               model: data.settings.writer || '',
               segments: meeting.segments || [],
               durationSeconds: meeting.seconds || 0,
             });
-            await save();
+            if (!drafts.has(meeting) && !(await save())) {
+              meeting.summary = prior;
+              return;
+            }
             renderList();
             toast('Summary updated');
           },
@@ -440,8 +552,11 @@ export function renderMeetings(container, api) {
           'Delete meeting',
           async () => {
             if (await confirm('Delete these meeting notes?')) {
-              data.meetings = (data.meetings || []).filter((m) => m !== meeting);
-              await save();
+              if (!drafts.delete(meeting)) {
+                const before = data.meetings;
+                data.meetings = before.filter((m) => m !== meeting);
+                if (!(await save())) data.meetings = before;
+              }
               renderList();
             }
           },
@@ -451,6 +566,21 @@ export function renderMeetings(container, api) {
       );
       top.append(heading, actions);
       card.append(top);
+      if (drafts.has(meeting)) {
+        const retry = el('button', 'btn', 'Retry save');
+        retry.type = 'button';
+        retry.onclick = async () => {
+          if (retry.disabled || !drafts.has(meeting)) return;
+          retry.disabled = true;
+          const saved = await persistMeeting(meeting);
+          if (!disposed) {
+            if (!active) showNote(saved ? savedNotice() : unsaved);
+            renderList();
+          }
+        };
+        card.append(el('p', 'meet-note', unsaved), retry);
+      }
+      if (meeting.warning) card.append(el('p', 'meet-note', meeting.warning));
 
       const sumSection = el('div', 'meet-section');
       sumSection.append(el('h4', '', 'Summary'), el('p', '', meeting.summary?.summary || 'No summary.'));
@@ -512,8 +642,11 @@ export function renderMeetings(container, api) {
   detectTimer = setInterval(pollDetect, 4000);
 
   return () => {
+    if (disposed) return;
+    disposed = true;
     clearInterval(detectTimer);
     clearInterval(tickTimer);
-    if (active) cancelMeeting();
+    cancelMeeting(active);
+    unsubscribe?.();
   };
 }

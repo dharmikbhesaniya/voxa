@@ -3,6 +3,7 @@ import { createShortcut, keyLabel, volumeKeys } from './shortcut.mjs';
 import { commands, transformText } from './intelligence.mjs';
 import {
   initialData,
+  historyEntry,
   models,
   styles,
   prune,
@@ -19,7 +20,20 @@ import { renderMeetings } from './meetings.mjs';
 import { renderSettings } from './settings.mjs';
 import { icon } from './icons.mjs';
 import { installDropdowns } from './dropdown.mjs';
-import { $, menu, labels, options, toast, explain, ask, dialog, para, field, wave, playCue } from './ui.mjs';
+import {
+  $,
+  menu,
+  labels,
+  options,
+  toast,
+  explain,
+  ask,
+  dialog,
+  para,
+  field,
+  wave,
+  playCue,
+} from './ui.mjs';
 
 const bridge = window.voxa;
 const editor = $('text');
@@ -33,6 +47,7 @@ let system,
   page = 'home',
   context = '',
   ready = false,
+  meeting = null,
   operation = null;
 let undoStack = [],
   lastFailedAudio = null,
@@ -82,7 +97,10 @@ function offerRetry(samples) {
   node.append(msg, actions);
   node.hidden = false;
 }
-window.addEventListener('beforeunload', clearFailedAudio);
+window.addEventListener('beforeunload', () => {
+  meeting?.cancel();
+  clearFailedAudio();
+});
 const isWindows = () => system.platform === 'win32';
 const isMac = () => system.platform === 'darwin';
 const macLabel = () => keyLabel(cfg.macKey, cfg.macCustomShortcut);
@@ -100,20 +118,20 @@ const macHints = {
     if (cfg.macKey === 'Custom' && !cfg.macCustomShortcut)
       return 'Record a custom shortcut in Settings or use the microphone button.';
     const label = macLabel();
-    const tail = cfg.macFn ? ' to insert without using the clipboard.' : ' to dictate into Voxa.';
+    const tail = cfg.macFn ? ' to insert at the cursor.' : ' to dictate into Voxa.';
     if (Object.hasOwn(volumeKeys, cfg.macKey))
       return 'Hold ' + label + ' in a text field and release' + tail;
     return macHandsFreeOn()
       ? 'Hold ' + label + ' to dictate, or double-tap for hands-free' + tail
       : 'Hold ' + label + ' to dictate and release' + tail;
   },
-  off: 'Choose a shortcut key above. Turn this on to type directly into other apps without using the clipboard.',
+  off: 'Choose a shortcut above to enable insertion into other apps.',
 };
 const macInsertHint = () => {
   if (!cfg.macFn)
     return 'Enable to insert dictated text directly into other apps. Leave off to keep text in Voxa.';
   if (system.macStatus === 'ready')
-    return 'Active. Uses direct Accessibility in native apps and transient Cmd + V paste with clipboard restore in Electron/web apps.';
+    return 'Active. Control + Command + V repeats your last transcript using the selected paste method.';
   return macHints[system.macStatus] || macHints.off;
 };
 function updateMacStatus(status) {
@@ -207,7 +225,25 @@ function open(text) {
   commit(text);
   go('home');
 }
+// The Meetings view owns its recorder. Mirror the session here so shortcuts,
+// Escape, the menu bar and lock-screen cancellation share one busy state.
+function onMeetingState(phase, cancel, id) {
+  if (phase === 'idle') {
+    if (meeting?.id !== id) return;
+    meeting = null;
+    shortcut.reset();
+    bridge.indicate('', id);
+    return;
+  }
+  meeting = { phase, cancel, id };
+  const state = { starting: 'starting', recording: 'listening', processing: 'working' }[phase];
+  bridge.indicate(state, id);
+}
 function go(next) {
+  if (meeting && meeting.phase !== 'starting') {
+    toast('Stop or cancel the meeting before leaving this page.');
+    return;
+  }
   if (operation && next !== 'home') {
     toast('Finish or cancel the current operation first.');
     return;
@@ -216,7 +252,8 @@ function go(next) {
   cleanupSettings?.();
   cleanupSettings = undefined;
   page = next;
-  $('mac-setup').hidden = !isMac() || !macHasShortcut() || system.macStatus === 'ready' || page !== 'home';
+  $('mac-setup').hidden =
+    !isMac() || !macHasShortcut() || system.macStatus === 'ready' || page !== 'home';
   document.querySelector('h1').textContent = labels[page][0];
   document.querySelectorAll('[data-page]').forEach((b) => {
     if (b.dataset.page === page) b.setAttribute('aria-current', 'page');
@@ -253,7 +290,9 @@ function go(next) {
     cleanupSettings = renderMeetings($('view'), {
       ...api,
       bridge,
-      ready: () => ready,
+      system,
+      onMeetingState,
+      ready: () => ready && !operation,
     });
   } else if (page === 'home') {
     if (!operation) idleUI();
@@ -377,6 +416,10 @@ function done(job) {
   idleUI();
 }
 function abort() {
+  if (meeting) {
+    meeting.cancel();
+    return;
+  }
   const job = operation;
   if (!job) return;
   job.controller.abort();
@@ -409,7 +452,8 @@ async function load(download = false) {
   }
 }
 function validStart() {
-  if (!data || operation || $('modal').open || document.querySelector('dialog[open]')) return false;
+  if (!data || operation || meeting || $('modal').open || document.querySelector('dialog[open]'))
+    return false;
   if (!ready) {
     bridge.show();
     go('home');
@@ -568,7 +612,7 @@ async function processAudio(job, samples) {
         segments: speechSegments,
         targetRole: job.target?.roleName || '',
       });
-  const preAiText = text;
+  const preAiText = command ? undefined : text;
   let aiEdited = false;
   let caution = '';
   if (
@@ -581,8 +625,10 @@ async function processAudio(job, samples) {
   }
   if (command) {
     $('state').textContent = 'Applying your command';
-    text = await editSelection(text, raw, cfg, context, bridge.rewrite);
-    aiEdited = text !== preAiText;
+    job.selected = '';
+    const edited = await editSelection(text, raw, cfg, context, bridge.rewrite);
+    aiEdited = edited !== text;
+    text = edited;
   } else if (style !== 'verbatim' && cfg.autoRewrite && cfg.writer && cfg.custom.trim()) {
     $('state').textContent = 'Rewriting locally';
     try {
@@ -609,10 +655,13 @@ async function processAudio(job, samples) {
   if (!text && !pressEnter) throw new Error('Nothing left after formatting. Try Verbatim style.');
   if (text) {
     const separator = editor.value.endsWith('\n') || text.startsWith('\n') ? '' : '\n';
-    const result = !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
+    const result =
+      !command && cfg.append && editor.value.trim() ? editor.value + separator + text : text;
     if (result.length > editor.maxLength) {
       if (!(fn && cfg.macFn && job.target?.id)) {
-        throw new Error('This exceeds the editor limit. Save the current text and clear the editor first.');
+        throw new Error(
+          'This exceeds the editor limit. Save the current text and clear the editor first.',
+        );
       }
       // Still insert into the external target even when the local scratchpad is full.
       caution = caution || 'Inserted externally. Clear the Voxa scratchpad to keep appending.';
@@ -621,15 +670,11 @@ async function processAudio(job, samples) {
     }
   }
   const time = Date.now();
-  if (text) bridge.setLastTranscript?.(text);
+  if (isMac() && text && cfg.macFn && macHasShortcut()) bridge.setLastTranscript(text);
   if (text && cfg.history !== 'off') {
-    data.history.unshift({
-      time,
-      text,
-      seconds: duration,
-      style,
-      ...(aiEdited ? { aiEdited: true, rawText: preAiText } : {}),
-    });
+    data.history.unshift(
+      historyEntry({ time, text, seconds: duration, style, aiEdited, rawText: preAiText }),
+    );
   }
   if (cfg.stats) data.stats.unshift({ time, seconds: duration, words: count(raw) });
   const outside =
@@ -670,6 +715,11 @@ async function processAudio(job, samples) {
     );
 }
 function onShortcut(type) {
+  if (meeting) {
+    if (type === 'cancel') abort();
+    else if (type?.type === 'fn-down') bridge.ignoreMac();
+    return;
+  }
   if (type === 'hold-up') {
     if (operation?.source === 'volume') finish();
     return;
@@ -998,7 +1048,7 @@ function wire() {
     }
   };
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && operation) abort();
+    if (event.key === 'Escape' && (operation || meeting)) abort();
   });
   bridge.onError((message) => {
     system.connected = false;
